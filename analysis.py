@@ -4,12 +4,13 @@ Fitting and plotting for the calibration experiments.
 Pure numpy / scipy / matplotlib (no qick), so data saved on the board can be re-analysed
 on a laptop with ``save.load_run``.
 
-Every ``fit_*`` function returns a plain dict of results (and raises on failure);
-every ``plot_*`` function returns a matplotlib Figure.
+Every ``fit_*`` function returns a plain dict of results (and raises on failure) and takes
+an optional ``p0`` dict that overrides the automatic initial guess of any parameter by name,
+e.g. ``fit_lorentzian(f, y, p0={"f0": 4476.9})``. Every ``plot_*`` function returns a Figure.
 """
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -83,18 +84,29 @@ def normalized_population(I, Q, ref_g, ref_e) -> np.ndarray:
     return np.real((z - g) * np.conj(d)) / abs(d) ** 2
 
 
-def plot_quantities(x, panels, fit_panel: Optional[str] = None, fit_x=None, fit_y=None,
-                    xlabel: str = "", title: str = "", fit_label: str = "Fit",
-                    vlines: Sequence[float] = ()):
-    """One stacked panel per (name, y, ylabel) in ``panels``; the fit is drawn on ``fit_panel``."""
+def plot_quantities(x, panels, overlays: Optional[Mapping[str, Dict]] = None, xlabel: str = "",
+                    title: str = "", span: Optional[Tuple[float, float]] = None):
+    """One stacked panel per (name, y, ylabel) in ``panels``.
+
+    overlays: {panel name: dict(x=..., y=..., label=..., vlines=[...])} - fit curve and/or
+              marker lines drawn on that panel (x/y may be None for markers only).
+    span:     (lo, hi) x-range used for the fit, shaded on every panel.
+    """
+    overlays = overlays or {}
     n = len(panels)
     fig, axs = plt.subplots(n, 1, figsize=(10, 1.2 + 2.6 * n), sharex=True, squeeze=False)
     for ax, (name, y, label) in zip(axs[:, 0], panels):
         ax.plot(x, y, "o-", ms=3, lw=0.8, label="Data")
-        if name == fit_panel and fit_x is not None:
-            ax.plot(fit_x, fit_y, "r-", lw=1.5, label=fit_label)
-            for v in vlines:
-                ax.axvline(v, ls="--", c="k", lw=0.8)
+        if span is not None:
+            ax.axvspan(*span, color="tab:orange", alpha=0.12, label="fit range")
+        ov = overlays.get(name)
+        if ov:
+            if ov.get("x") is not None:
+                ax.plot(ov["x"], ov["y"], "r-", lw=1.5, label=ov.get("label", "Fit"))
+            for k, v in enumerate(ov.get("vlines", ())):
+                ax.axvline(v, ls="--", c="k", lw=0.8,
+                           label=ov.get("label") if ov.get("x") is None and k == 0 else None)
+        if ov or span is not None:
             ax.legend(fontsize=9)
         ax.set_ylabel(label)
         ax.grid(True, alpha=0.4)
@@ -102,6 +114,21 @@ def plot_quantities(x, panels, fit_panel: Optional[str] = None, fit_x=None, fit_
     fig.suptitle(title)
     fig.tight_layout()
     return fig
+
+
+def _with_p0(names: Sequence[str], p0: Sequence[float], overrides: Optional[Mapping[str, float]],
+             lo: Optional[Sequence[float]] = None, hi: Optional[Sequence[float]] = None):
+    """Replace automatic initial guesses by the user's (by parameter name), kept inside bounds."""
+    p0 = [float(v) for v in p0]
+    if overrides:
+        unknown = set(overrides) - set(names)
+        if unknown:
+            raise ValueError(f"unknown p0 parameter(s) {sorted(unknown)}; this model's parameters are {list(names)}")
+        p0 = [float(overrides.get(n, v)) for n, v in zip(names, p0)]
+    if lo is not None:
+        p0 = [min(max(v, l + 1e-12 * max(1.0, abs(l))), h - 1e-12 * max(1.0, abs(h)))
+              if np.isfinite(l) or np.isfinite(h) else v for v, l, h in zip(p0, lo, hi)]
+    return p0
 
 
 def magnitude_db(I, Q) -> np.ndarray:
@@ -134,18 +161,24 @@ def lorentzian_power_dip(f, f0, kappa, A, offset):
     return offset - A / (1 + ((f - f0) / (kappa / 2.0)) ** 2)
 
 
-def fit_resonator_dip(freqs, I, Q, window_MHz: float = 3.0) -> Dict:
-    """Fit |S21|^2 around the transmission minimum. Returns f0, kappa (MHz) and Q_L."""
+RESONATOR_PARAMS = ("f0", "kappa", "A", "offset")
+
+
+def fit_resonator_dip(freqs, magnitude, window_MHz: float = 3.0, p0: Optional[Mapping] = None) -> Dict:
+    """Fit |S21|^2 = magnitude^2 within window_MHz around the minimum (or around p0["f0"]).
+    Returns f0, kappa (MHz) and Q_L. Parameters: f0, kappa, A, offset."""
     f = np.asarray(freqs, float)
-    power = np.abs(np.asarray(I) + 1j * np.asarray(Q)) ** 2
-    f0_guess = f[np.argmin(power)]
+    power = np.asarray(magnitude, float) ** 2
+    f0_guess = (p0 or {}).get("f0", f[np.argmin(power)])
     mask = np.abs(f - f0_guess) <= window_MHz / 2
     f_fit, p_fit = f[mask], power[mask]
+    if len(f_fit) < 5:
+        raise RuntimeError("fewer than 5 points inside the fit window")
     offset0 = p_fit.max()
     kappa0 = max(5 * (f[1] - f[0]), (f_fit[-1] - f_fit[0]) / 10)
-    p0 = [f0_guess, kappa0, offset0 - p_fit.min(), offset0]
-    popt, pcov = curve_fit(lorentzian_power_dip, f_fit, p_fit, p0=p0,
-                           bounds=([f_fit[0], 1e-4, 0, 0], [f_fit[-1], np.inf, np.inf, np.inf]))
+    lo, hi = [f_fit[0], 1e-4, 0, 0], [f_fit[-1], np.inf, np.inf, np.inf]
+    guess = _with_p0(RESONATOR_PARAMS, [f0_guess, kappa0, offset0 - p_fit.min(), offset0], p0, lo, hi)
+    popt, pcov = curve_fit(lorentzian_power_dip, f_fit, p_fit, p0=guess, bounds=(lo, hi))
     err = _errors(pcov)
     f0, kappa = popt[0], popt[1]
     q_l = f0 / kappa
@@ -197,14 +230,18 @@ def lorentzian(f, f0, fwhm, A, offset):
     return offset + A / (1 + ((f - f0) / (fwhm / 2)) ** 2)
 
 
-def fit_lorentzian(freqs, y) -> Dict:
-    """Peak or dip (the sign of A is free)."""
+LORENTZIAN_PARAMS = ("f0", "fwhm", "A", "offset")
+
+
+def fit_lorentzian(freqs, y, p0: Optional[Mapping] = None) -> Dict:
+    """Peak or dip (the sign of A is free). Parameters: f0, fwhm, A, offset."""
     f, y = np.asarray(freqs, float), np.asarray(y, float)
     base = np.median(y)
     k = np.argmax(np.abs(y - base))
-    p0 = [f[k], max(3 * (f[1] - f[0]), (f[-1] - f[0]) / 20), y[k] - base, base]
-    popt, pcov = curve_fit(lorentzian, f, y, p0=p0, maxfev=20000,
-                           bounds=([f[0], 0, -np.inf, -np.inf], [f[-1], f[-1] - f[0], np.inf, np.inf]))
+    lo, hi = [f[0], 0, -np.inf, -np.inf], [f[-1], f[-1] - f[0], np.inf, np.inf]
+    guess = _with_p0(LORENTZIAN_PARAMS, [f[k], max(3 * (f[1] - f[0]), (f[-1] - f[0]) / 20), y[k] - base, base],
+                     p0, lo, hi)
+    popt, pcov = curve_fit(lorentzian, f, y, p0=guess, maxfev=20000, bounds=(lo, hi))
     err = _errors(pcov)
     return dict(f0_MHz=popt[0], f0_err_MHz=err[0], fwhm_MHz=popt[1], amplitude=popt[2], popt=popt)
 
@@ -216,18 +253,22 @@ def damped_cosine(t, A, f, phi, tau, C):
     return A * np.exp(-t / tau) * np.cos(2 * np.pi * f * t + phi) + C
 
 
-def fit_rabi(t_us, y) -> Dict:
-    """Length Rabi: damped cosine. f in MHz (t in us). The pi time is half a period."""
+RABI_PARAMS = ("A", "f", "phi", "tau", "C")
+
+
+def fit_rabi(t_us, y, p0: Optional[Mapping] = None) -> Dict:
+    """Length Rabi: damped cosine. f in MHz (t in us). The pi time is half a period.
+    Parameters: A, f (MHz), phi, tau (us), C."""
     t, y = np.asarray(t_us, float), np.asarray(y, float)
     span = t[-1] - t[0]
     f0 = _fft_freq_guess(t, y)
+    lo = [0, 0, -2 * np.pi, span / 50, -np.inf]
+    hi = [np.inf, 0.5 / (t[1] - t[0]), 2 * np.pi, np.inf, np.inf]
     best = None
     for phi0 in (0, np.pi):
-        p0 = [np.ptp(y) / 2, f0, phi0, 2 * span, y.mean()]
+        guess = _with_p0(RABI_PARAMS, [np.ptp(y) / 2, f0, phi0, 2 * span, y.mean()], p0, lo, hi)
         try:
-            p, c = curve_fit(damped_cosine, t, y, p0=p0, maxfev=20000,
-                             bounds=([0, 0, -2 * np.pi, span / 50, -np.inf],
-                                     [np.inf, 0.5 / (t[1] - t[0]), 2 * np.pi, np.inf, np.inf]))
+            p, c = curve_fit(damped_cosine, t, y, p0=guess, maxfev=20000, bounds=(lo, hi))
         except (RuntimeError, ValueError):
             continue
         res = np.sum((y - damped_cosine(t, *p)) ** 2)
@@ -257,18 +298,22 @@ def _gain_for_angle(theta, a, b):
     return r.min()
 
 
-def fit_power_rabi(gains, y, method: str = "cosine") -> Dict:
+POWER_RABI_PARAMS = ("A", "a", "b", "C")
+
+
+def fit_power_rabi(gains, y, method: str = "cosine", p0: Optional[Mapping] = None) -> Dict:
     """pi and pi/2 gains from an amplitude Rabi.
 
     method='cosine': fit C + A cos(a g + b g^2) (allows a slightly nonlinear drive).
+                     Parameters: A, a (rad per gain unit), b, C.
     method='peak'  : parabola around the first extremum = pi; pi/2 where the signal crosses
                      halfway between the ground level and the pi level (no model).
     """
     g, y = np.asarray(gains, float), np.asarray(y, float)
     if method == "cosine":
         f0 = _fft_freq_guess(g, y)                      # cycles per gain unit
-        p0 = [y[0] - y.mean(), 2 * np.pi * f0, 0.0, y.mean()]
-        popt, pcov = curve_fit(rabi_nonlinear, g, y, p0=p0, maxfev=20000)
+        guess = _with_p0(POWER_RABI_PARAMS, [y[0] - y.mean(), 2 * np.pi * f0, 0.0, y.mean()], p0)
+        popt, pcov = curve_fit(rabi_nonlinear, g, y, p0=guess, maxfev=20000)
         g_pi = _gain_for_angle(np.pi, popt[1], popt[2])
         g_pi2 = _gain_for_angle(np.pi / 2, popt[1], popt[2])
         return dict(pi_gain=g_pi, pi2_gain=g_pi2, method=method, popt=popt)
@@ -444,13 +489,17 @@ def exp_decay(t, A, T, C):
     return A * np.exp(-t / T) + C
 
 
-def fit_exp_decay(t_us, y) -> Dict:
+EXP_DECAY_PARAMS = ("A", "T", "C")
+
+
+def fit_exp_decay(t_us, y, p0: Optional[Mapping] = None) -> Dict:
+    """A exp(-t/T) + C. Parameters: A, T (us), C."""
     t, y = np.asarray(t_us, float), np.asarray(y, float)
     tail = max(3, len(y) // 10)
     C0 = y[-tail:].mean()
-    p0 = [y[0] - C0, (t[-1] - t[0]) / 3, C0]
-    popt, pcov = curve_fit(exp_decay, t, y, p0=p0, maxfev=20000,
-                           bounds=([-np.inf, 1e-3, -np.inf], [np.inf, 100 * t[-1], np.inf]))
+    lo, hi = [-np.inf, 1e-3, -np.inf], [np.inf, 100 * t[-1], np.inf]
+    guess = _with_p0(EXP_DECAY_PARAMS, [y[0] - C0, (t[-1] - t[0]) / 3, C0], p0, lo, hi)
+    popt, pcov = curve_fit(exp_decay, t, y, p0=guess, maxfev=20000, bounds=(lo, hi))
     err = _errors(pcov)
     return dict(T_us=popt[1], T_err_us=err[1], amplitude=popt[0], offset=popt[2], popt=popt)
 
@@ -460,9 +509,14 @@ def decaying_cosine(t, A, T2, f, phi, C, n=1.0):
     return A * np.exp(-(t / T2) ** n) * np.cos(2 * np.pi * f * t + phi) + C
 
 
-def fit_decaying_cosine(t_us, y, f_guess_MHz: Optional[float] = None, stretch: bool = False) -> Dict:
+DECAYING_COSINE_PARAMS = ("A", "T2", "f", "phi", "C", "n")
+
+
+def fit_decaying_cosine(t_us, y, f_guess_MHz: Optional[float] = None, stretch: bool = False,
+                        p0: Optional[Mapping] = None) -> Dict:
     """Ramsey / echo / CPMG fringes. Tries several starting phases and keeps the best fit.
-    stretch=True also fits the envelope exponent n (between 0.8 and 3)."""
+    stretch=True also fits the envelope exponent n (between 0.8 and 3).
+    Parameters: A, T2 (us), f (MHz), phi, C, n (only with stretch=True)."""
     t, y = np.asarray(t_us, float), np.asarray(y, float)
     dt = t[1] - t[0]
     f0 = _fft_freq_guess(t, y)
@@ -477,10 +531,13 @@ def fit_decaying_cosine(t_us, y, f_guess_MHz: Optional[float] = None, stretch: b
         model = lambda t, A, T2, f, phi, C: decaying_cosine(t, A, T2, f, phi, C, 1.0)
         extra = []
     best = None
+    names = DECAYING_COSINE_PARAMS[:len(lo)]
+    if p0 and "n" in p0 and not stretch:
+        raise ValueError("p0['n'] needs stretch=True")
     for phi0 in (0, np.pi / 2, np.pi, -np.pi / 2):
+        guess = _with_p0(names, [A0, T0, f0, phi0, C0] + extra, p0, lo, hi)
         try:
-            p, c = curve_fit(model, t, y, p0=[A0, T0, f0, phi0, C0] + extra,
-                             bounds=(lo, hi), maxfev=20000)
+            p, c = curve_fit(model, t, y, p0=guess, bounds=(lo, hi), maxfev=20000)
         except (RuntimeError, ValueError):
             continue
         res = np.sum((y - model(t, *p)) ** 2)
@@ -506,3 +563,115 @@ def fit_t2_vs_n(n_pulses, t2_us, t2_err_us) -> Dict:
     (pT, pg), cov = curve_fit(power, N, T, p0=[T[0], 0.5], sigma=E, absolute_sigma=True)
     alpha = pg / (1 - pg) if pg < 1 else np.inf
     return dict(T2_single_us=pT, gamma=pg, gamma_err=np.sqrt(cov[1, 1]), alpha=alpha)
+
+
+# ======================================================================================
+# Time of flight
+# ======================================================================================
+def find_arrival(t_us, I, Q, edge_fraction: float = 0.5, baseline_fraction: float = 0.1) -> Dict:
+    """When the readout pulse reaches the ADC: first sample whose magnitude rises above
+    baseline + edge_fraction * (plateau - baseline). The baseline is the median of the first
+    baseline_fraction of the trace; the plateau the 95th percentile."""
+    t = np.asarray(t_us, float)
+    mag = np.hypot(np.asarray(I, float), np.asarray(Q, float))
+    n0 = max(3, int(baseline_fraction * len(mag)))
+    base, top = np.median(mag[:n0]), np.percentile(mag, 95)
+    if top - base <= 5 * np.std(mag[:n0]):
+        raise RuntimeError("no clear pulse in the trace (raise the gain or the number of rounds)")
+    level = base + edge_fraction * (top - base)
+    k = int(np.argmax(mag > level))
+    return dict(arrival_us=float(t[k]), baseline=float(base), plateau=float(top), level=float(level))
+
+
+def plot_time_of_flight(t_us, I, Q, fit: Optional[Dict], title: str = "Time of flight"):
+    fig, ax = plt.subplots(figsize=(10, 4.5))
+    ax.plot(t_us, I, lw=0.8, label="I")
+    ax.plot(t_us, Q, lw=0.8, label="Q")
+    ax.plot(t_us, np.hypot(I, Q), "k", lw=1.0, label="|IQ|")
+    if fit:
+        ax.axhline(fit["level"], c="gray", ls=":", lw=0.8)
+        ax.axvline(fit["arrival_us"], c="r", ls="--", label=f"arrival {fit['arrival_us']:.3f} us")
+    ax.set_xlabel("Time after ADC trigger (us)")
+    ax.set_ylabel("ADC (a.u.)")
+    ax.set_title(title)
+    ax.grid(alpha=0.4)
+    ax.legend()
+    fig.tight_layout()
+    return fig
+
+
+# ======================================================================================
+# Readout optimisation
+# ======================================================================================
+def plot_fidelity_map(gains, lengths_us, fidelity, best: Optional[Tuple[float, float]] = None,
+                      title: str = "Readout fidelity"):
+    fig, ax = plt.subplots(figsize=(9, 6))
+    pcm = ax.pcolormesh(lengths_us, gains, np.asarray(fidelity) * 100, shading="nearest", cmap="viridis")
+    fig.colorbar(pcm, ax=ax, label="Fidelity (%)")
+    if best is not None:
+        ax.plot(best[1], best[0], "r*", ms=16, label=f"best: gain {best[0]:.0f}, {best[1]:.2f} us")
+        ax.legend()
+    ax.set_xlabel("Readout length (us)")
+    ax.set_ylabel("Readout gain")
+    ax.set_title(title)
+    fig.tight_layout()
+    return fig
+
+
+# ======================================================================================
+# Bloch sphere
+# ======================================================================================
+def bloch_from_rotation(angle_deg: float, phase_deg: float) -> np.ndarray:
+    """Bloch vector after rotating |0> by angle_deg about the equatorial axis at phase_deg
+    (phase 0 = X, 90 = Y): (sin(phi) sin(theta), -cos(phi) sin(theta), cos(theta))."""
+    th, ph = np.radians(angle_deg), np.radians(phase_deg)
+    return np.array([np.sin(ph) * np.sin(th), -np.cos(ph) * np.sin(th), np.cos(th)])
+
+
+def rotation_for_bloch(vector) -> Tuple[float, float]:
+    """(angle_deg, phase_deg) of the single rotation that takes |0> to the Bloch vector."""
+    x, y, z = np.asarray(vector, float) / np.linalg.norm(vector)
+    angle = np.degrees(np.arccos(np.clip(z, -1, 1)))
+    phase = np.degrees(np.arctan2(x, -y)) if np.hypot(x, y) > 1e-9 else 0.0
+    return float(angle), float(phase % 360)
+
+
+def plot_bloch(vectors: Mapping[str, Sequence[float]], expected: Optional[Sequence[float]] = None,
+               title: str = "State tomography"):
+    """3-D Bloch sphere with each measured vector, and a bar chart of the components."""
+    fig = plt.figure(figsize=(13, 5.5))
+    ax = fig.add_subplot(1, 2, 1, projection="3d")
+    u, v = np.mgrid[0:2 * np.pi:40j, 0:np.pi:20j]
+    ax.plot_wireframe(np.cos(u) * np.sin(v), np.sin(u) * np.sin(v), np.cos(v), color="0.85", lw=0.5)
+    for a, lbl in zip(np.eye(3), ("x", "y", "z")):
+        ax.plot(*np.stack([-a, a]).T, color="0.5", lw=0.8)
+        ax.text(*(1.15 * a), lbl)
+    ax.text(0, 0, -1.3, "|1>")
+    ax.text(0, 0, 1.2, "|0>")
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    for (name, r), c in zip(vectors.items(), colors):
+        ax.quiver(0, 0, 0, *r, color=c, lw=2.5, arrow_length_ratio=0.12, label=name)
+    if expected is not None:
+        ax.quiver(0, 0, 0, *expected, color="k", lw=1.5, ls="--", arrow_length_ratio=0.1, label="target")
+    ax.set_xlim(-1, 1); ax.set_ylim(-1, 1); ax.set_zlim(-1, 1)
+    ax.set_box_aspect((1, 1, 1))
+    ax.set_axis_off()
+    ax.legend(loc="upper left", fontsize=9)
+
+    ax2 = fig.add_subplot(1, 2, 2)
+    series = dict(vectors)
+    if expected is not None:
+        series = {"target": expected, **series}
+    width = 0.8 / len(series)
+    for i, (name, r) in enumerate(series.items()):
+        ax2.bar(np.arange(3) + (i - (len(series) - 1) / 2) * width, r, width,
+                color="k" if name == "target" else colors[(i - (expected is not None)) % len(colors)],
+                alpha=0.35 if name == "target" else 0.9, label=name)
+    ax2.set_xticks(range(3), ["<x>", "<y>", "<z>"])
+    ax2.set_ylim(-1.05, 1.05)
+    ax2.axhline(0, c="k", lw=0.8)
+    ax2.grid(axis="y", alpha=0.4)
+    ax2.legend(fontsize=9)
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig

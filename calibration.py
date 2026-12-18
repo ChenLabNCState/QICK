@@ -10,7 +10,7 @@ Every calibrated number lives in one of three dataclasses:
 bundled together in a ``Calibration``.  Experiments receive a ``Calibration`` and read
 attributes (``cal.readout.f_res``), never string keys.
 
-On disk (``calibrations/``):
+On disk, one folder per qubit (``calibrations/Q1/``, ``calibrations/Q2/``, ...):
 
     latest_calibration.json     always the most recent value of every parameter.
                                 Overwritten each time a calibration experiment finishes.
@@ -138,12 +138,13 @@ def diff(old: Optional[Calibration], new: Calibration) -> Dict[str, List[Any]]:
 # Store
 # --------------------------------------------------------------------------------------
 class CalibrationStore:
-    """Reads and writes ``latest_calibration.json`` and ``calibration_history.jsonl``.
+    """Reads and writes one qubit's ``latest_calibration.json`` and ``calibration_history.jsonl``
+    in ``calibrations/<qubit>/``.
 
     Typical use::
 
-        store = CalibrationStore()
-        cal = store.load()                     # latest values
+        store = CalibrationStore("Q1")         # or "Q2", ...
+        cal = store.load()                     # latest values for that qubit
         ...
         store.save(new_cal, source="T1")       # overwrite latest (+ append to history)
     """
@@ -151,10 +152,30 @@ class CalibrationStore:
     LATEST = "latest_calibration.json"
     HISTORY = "calibration_history.jsonl"
 
-    def __init__(self, directory: Path | str = CAL_DIR):
-        self.directory = Path(directory)
+    def __init__(self, qubit: str = "Q1", root: Path | str = CAL_DIR):
+        self.qubit = qubit
+        self.root = Path(root)
+        self.directory = self.root / qubit
         self.latest_path = self.directory / self.LATEST
         self.history_path = self.directory / self.HISTORY
+        self._migrate_flat_layout()
+
+    @classmethod
+    def qubits(cls, root: Path | str = CAL_DIR) -> List[str]:
+        """Qubits that have a calibration folder."""
+        root = Path(root)
+        return sorted(d.name for d in root.iterdir() if (d / cls.LATEST).exists()) if root.exists() else []
+
+    def _migrate_flat_layout(self):
+        """Files written before per-qubit folders sat directly in calibrations/: they belong to Q1."""
+        if self.qubit != "Q1":
+            return
+        for name in (self.LATEST, self.HISTORY):
+            old, new = self.root / name, self.directory / name
+            if old.exists() and not new.exists():
+                self.directory.mkdir(parents=True, exist_ok=True)
+                old.replace(new)
+                print(f"[calibration] moved {old} -> {new}")
 
     # ---- reading -------------------------------------------------------------------------
     def _read_latest(self) -> Optional[Dict[str, Any]]:
@@ -167,11 +188,13 @@ class CalibrationStore:
         """Latest calibration. If no file exists yet, one is created from the defaults."""
         doc = self._read_latest()
         if doc is None:
-            cal = Calibration()
-            print(f"[calibration] {self.latest_path} not found: starting from the defaults in calibration.py")
+            cal = Calibration(qubit_name=self.qubit)
+            print(f"[calibration] {self.latest_path} not found: starting {self.qubit} from the defaults "
+                  f"in calibration.py")
             self.save(cal, source="defaults", history=False)
             return cal
-        return Calibration.from_dict(doc["calibration"])
+        cal = Calibration.from_dict(doc["calibration"])
+        return cal if cal.qubit_name == self.qubit else replace(cal, qubit_name=self.qubit)
 
     def last_updated(self) -> Dict[str, str]:
         """{'qubit.f_ge': '2026-12-18T10:41:07 (QubitSpectroscopy)', ...}"""
@@ -194,6 +217,8 @@ class CalibrationStore:
              history: bool = True, note: str = "") -> Dict[str, List[Any]]:
         """Overwrite the latest calibration with ``cal``; optionally append to the history.
         Returns the changes as {'group.param': [old, new]}."""
+        if cal.qubit_name != self.qubit:
+            raise ValueError(f"this store is for {self.qubit} but the calibration is for {cal.qubit_name}")
         self.directory.mkdir(parents=True, exist_ok=True)
         doc = self._read_latest()
         old = Calibration.from_dict(doc["calibration"]) if doc else None

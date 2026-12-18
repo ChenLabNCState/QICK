@@ -1,7 +1,7 @@
 """
 Saving measurement data.
 
-Everything goes under ``Lab_Data/<YY_MM_DD>/<Experiment>/`` with the file stem
+Everything goes under ``Lab_Data/<Qubit>/<YY_MM_DD>/<Experiment>/`` with the file stem
 ``<HHMMSS>_<Experiment>_<Qubit>[_tag]``:
 
     <stem>.npz            every array
@@ -44,10 +44,11 @@ def write_json(path: Path | str, obj: Any) -> None:
         json.dump(obj, f, indent=4, default=to_jsonable)
 
 
-def experiment_dir(experiment: str, root: Path = DATA_ROOT, day: Optional[datetime] = None) -> Path:
-    """Lab_Data/<YY_MM_DD>/<experiment>/ (created if needed)."""
+def experiment_dir(experiment: str, qubit: str = "Q1", root: Path = DATA_ROOT,
+                   day: Optional[datetime] = None) -> Path:
+    """Lab_Data/<qubit>/<YY_MM_DD>/<experiment>/ (created if needed)."""
     day = day or datetime.now()
-    d = Path(root) / day.strftime("%y_%m_%d") / experiment
+    d = Path(root) / qubit / day.strftime("%y_%m_%d") / experiment
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -76,7 +77,7 @@ def save_data(experiment: str, qubit: str = "Q1", data: Optional[Dict[str, Any]]
               params: Any = None, tag: str = "", root: Path = DATA_ROOT) -> Path:
     """Save the raw data and parameters of one measurement (right after acquiring it).
     Returns the file stem (without extension); save_analysis() writes next to it."""
-    stem = _new_stem(experiment_dir(experiment, root), experiment, qubit, tag)
+    stem = _new_stem(experiment_dir(experiment, qubit, root), experiment, qubit, tag)
 
     arrays = {k: np.asarray(v) for k, v in (data or {}).items() if v is not None}
     if arrays:
@@ -96,16 +97,15 @@ def save_data(experiment: str, qubit: str = "Q1", data: Optional[Dict[str, Any]]
     return stem
 
 
-def save_analysis(stem: Path | str, fit: Optional[Dict[str, Any]] = None, figures: Iterable = (),
+def save_analysis(stem: Path | str, fits: Optional[Dict[str, Dict[str, Any]]] = None, figures: Iterable = (),
                   options: Optional[Dict[str, Any]] = None) -> None:
-    """Save the fit result and figures next to the data. Re-analysing the same data overwrites
-    the previous fit and figures."""
+    """Save the fit results (one per fitted quantity) and figures next to the data.
+    Re-analysing the same data overwrites the previous fit and figures."""
     stem, figures = Path(stem), list(figures)
     for old in stem.parent.glob(f"{stem.name}_fig*.png"):
         old.unlink()
-    if fit is not None:
-        write_json(f"{stem}_fit.json", {"options": options or {},
-                                         **{k: v for k, v in fit.items() if not callable(v)}})
+    clean = {name or "fit": {k: v for k, v in fit.items() if not callable(v)} for name, fit in (fits or {}).items()}
+    write_json(f"{stem}_fit.json", {"options": options or {}, "fits": clean})
     for i, fig in enumerate(figures, start=1):
         save_figure(fig, stem, i)
     print(f"[save] analysis -> {stem}_fit.json" + (f" + {len(figures)} figure(s)" if figures else ""))

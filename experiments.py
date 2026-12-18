@@ -13,7 +13,8 @@ Two layers
   measurement. Settings shared by every experiment live on the base class (``cal``,
   ``reps``, ``rounds``); each subclass declares the extra fields it needs. Three separate steps:
       result = exp.run(soc, soccfg)                 measure + save the raw data
-      exp.analyze(result, **fit_options)            fit + plot + save the fit (repeatable)
+      exp.analyze(result, **fit_options)            fit + plot + save the fit (repeatable;
+                                                    fit_on / show / method / fit_range / p0 / value)
       cal = exp.update_calibration(store, result)   show the changes, ask y/N, write the file
 
 Which averager?
@@ -32,7 +33,7 @@ from __future__ import annotations
 import warnings
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -162,14 +163,14 @@ class ResonatorProgram(SingleQubitProgram, AveragerProgram):
     """Readout tone only, at one frequency and gain (software frequency loop)."""
 
     def __init__(self, soccfg, exp, freq_MHz: float, gain: int, pulse_us: float,
-                 adc_trig_offset_us: float, relax_us: float):
+                 adc_trig_offset_us: float, relax_us: float, window_us: Optional[float] = None):
         self.freq_MHz, self.gain = freq_MHz, gain
         self.pulse_us, self.adc_offset_us, self.relax_us = pulse_us, adc_trig_offset_us, relax_us
+        self.window_us = pulse_us - adc_trig_offset_us if window_us is None else window_us
         super().__init__(soccfg, exp)
 
     def initialize(self):
-        self.setup_readout(self.freq_MHz, self.gain, self.pulse_us,
-                           window_us=self.pulse_us - self.adc_offset_us)
+        self.setup_readout(self.freq_MHz, self.gain, self.pulse_us, window_us=self.window_us)
         self.synci(200)
 
     def body(self):
@@ -375,11 +376,11 @@ class TomographyProgram(SingleQubitProgram, AveragerProgram):
         self.synci(200)
 
     def body(self):
-        e, q = self.exp, self.qubit_cal
-        gain = q.pi2_gain if e.prep_gain is None else e.prep_gain
-        length = q.pi2_length_us if e.prep_length_us is None else e.prep_length_us
-        if gain > 0:
-            self.set_qubit_pulse(gain, self.qubit_cycles(length), e.prep_phase_deg)
+        e = self.exp
+        prep = e.prep_pulse()                  # (gain, length_us, phase_deg) or None for |0>
+        if prep is not None:
+            gain, length, phase = prep
+            self.set_qubit_pulse(gain, self.qubit_cycles(length), phase)
             self.pulse(ch=self.hw.qubit_ch)
             self.sync_all()
         if self.basis == "x":
@@ -423,9 +424,9 @@ def _raw_shots(prog) -> np.ndarray:
     return iq - np.asarray(prog.soccfg["readouts"][ro_ch].get("iq_offset", 0.0))
 
 
-def _acquire_shots(prog, soc) -> Tuple[np.ndarray, np.ndarray]:
+def _acquire_shots(prog, soc, progress: bool = False) -> Tuple[np.ndarray, np.ndarray]:
     """Run an AveragerProgram and return every shot's (I, Q)."""
-    prog.acquire(soc, load_pulses=True, progress=False)
+    prog.acquire(soc, load_pulses=True, progress=progress)
     iq = _raw_shots(prog).reshape(-1, 2)
     return iq[:, 0], iq[:, 1]
 
@@ -438,6 +439,17 @@ def _acquire_sweep_shots(prog, soc, progress: bool):
     return np.asarray(i[0][0], float), np.asarray(q[0][0], float), iq[..., 0], iq[..., 1]
 
 
+def _acquire_trace(prog, soc, progress: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Decimated (time-resolved) readout, averaged over rounds: (t_us, I, Q)."""
+    arr = np.asarray(prog.acquire_decimated(soc, load_pulses=True, progress=progress)[0], float)
+    if arr.ndim == 2 and arr.shape[0] == 2 and arr.shape[1] != 2:    # (2, length)
+        I, Q = arr
+    else:                                                           # (length, 2)
+        arr = arr.reshape(-1, 2)
+        I, Q = arr[:, 0], arr[:, 1]
+    return np.asarray(prog.get_time_axis(0), float), I, Q
+
+
 # ======================================================================================
 # Experiments
 # ======================================================================================
@@ -447,14 +459,15 @@ class Result:
     name: str
     data: Dict[str, Any]
     params: Dict[str, Any]
-    path: Optional[str] = None                 # file stem of the saved data
-    fit: Optional[Dict[str, Any]] = None       # set by Experiment.analyze()
+    path: Optional[str] = None                      # file stem of the saved data
+    fit: Optional[Dict[str, Any]] = None            # first fit (set by Experiment.analyze())
+    fits: Dict[str, Dict[str, Any]] = field(default_factory=dict)   # every fit, by quantity
     figures: List[Any] = field(default_factory=list)
 
     @classmethod
     def load(cls, stem) -> "Result":
         """Reload a saved measurement, e.g. to re-analyse it later:
-        exp.analyze(Result.load('Lab_Data/26_12_18/T1/104512_T1_Q1'))"""
+        exp.analyze(Result.load('Lab_Data/Q1/26_12_18/T1/104512_T1_Q1'))"""
         saved = load_run(stem)
         params = saved["params"] or {}
         return cls(params.get("experiment", "?"), saved["data"], params, str(stem))
@@ -464,19 +477,15 @@ class Result:
 class Experiment(ABC):
     """Base class: what every experiment needs.
 
-    cal     calibration to use (from CalibrationStore.load())
+    cal     calibration to use (from CalibrationStore(qubit).load(); use cal.with_readout(...)
+            / cal.with_qubit(...) to change a value for one experiment only)
     reps    shots averaged in hardware per point
     rounds  software repetitions of the whole acquisition (qick "rounds")
 
     Workflow (one notebook cell each):
         result = exp.run(soc, soccfg)                # measure + save raw data (always I and Q)
-        exp.analyze(result, fit_on="Q", show=[...])  # fit + plot + save; re-run freely
+        exp.analyze(result, fit_on="Q", ...)         # fit + plot + save; re-run freely
         cal = exp.update_calibration(store, result)  # show changes, ask, then write
-
-    Analysis options of 1-D experiments (fields, settable per analyze() call):
-        fit_on  which quantity to fit: "I", "Q", "magnitude", "phase"
-                (T1 / Ramsey / echo / CPMG also: "population", "threshold")
-        show    which quantities to plot (the fitted one is always plotted)
     """
     cal: Calibration
     reps: int = 1000
@@ -500,29 +509,36 @@ class Experiment(ABC):
         """``cal`` with this experiment's result applied (default: unchanged)."""
         return cal
 
+    # -- hooks that experiments with several fits (one per quantity) override ---------------
+    def fit_quantities(self, data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """{name: fit}. Default: the single fit() result under the name ''."""
+        try:
+            fit = self.fit(data)
+        except Exception as err:                                 # noqa: BLE001 - keep going, show the data
+            warnings.warn(f"[{self.NAME}] fit failed: {err!r}")
+            return {}
+        return {} if fit is None else {"": fit}
+
+    def plot_all(self, data: Dict[str, Any], fits: Dict[str, Dict[str, Any]]) -> List[Any]:
+        return self.plot(data, next(iter(fits.values()), None))
+
     # -- shared ----------------------------------------------------------------------------
     def quantity(self, data: Dict[str, Any], name: str, suffix: str = "") -> np.ndarray:
         """The trace called ``name`` ('I', 'Q', 'magnitude', 'phase') from data['I'+suffix],
         data['Q'+suffix]."""
         return an.iq_quantity(data["I" + suffix], data["Q" + suffix], name)
 
-    def plot_sweep(self, x, data, fit, curve_x=None, curve_y=None, *, xlabel: str, title: str,
-                   fit_label: str = "Fit", vlines: Sequence[float] = ()):
-        """Stacked panels for every quantity in self.show (+ self.fit_on), fit drawn on fit_on."""
-        names = list(dict.fromkeys([*self.show, self.fit_on]))
-        panels = [(n, self.quantity(data, n), an.QUANTITY_LABELS[n]) for n in names]
-        has_fit = fit is not None and curve_x is not None
-        return an.plot_quantities(x, panels, self.fit_on if has_fit else None, curve_x, curve_y,
-                                  xlabel=xlabel, title=title, fit_label=fit_label,
-                                  vlines=vlines if has_fit else ())
-
     def params(self) -> Dict[str, Any]:
         return {"experiment": self.NAME, **asdict(self)}
+
+    def sub(self, cal: Calibration, **changes) -> "Experiment":
+        """A copy of this experiment with another calibration (and other field changes)."""
+        return replace(self, cal=cal, **changes)
 
     # -- step 1: measure ------------------------------------------------------------------
     def run(self, soc, soccfg, *, progress: bool = True, save: bool = True, tag: str = "") -> Result:
         """Acquire the data and save it (raw data + parameters). No fitting, no calibration."""
-        print(f"[{self.NAME}] acquiring ...")
+        print(f"[{self.NAME}] acquiring ({self.cal.qubit_name}) ...")
         data = self.acquire(soc, soccfg, progress=progress)
         params = self.params()
         path = save_data(self.NAME, self.cal.qubit_name, data=data, params=params, tag=tag) if save else None
@@ -531,68 +547,250 @@ class Experiment(ABC):
     # -- step 2: analyse (repeatable) ------------------------------------------------------
     def analyze(self, result: Result, *, plot: bool = True, save: bool = True,
                 **options) -> Optional[Dict[str, Any]]:
-        """Fit and plot ``result``; stores the fit in ``result.fit``. Run it as often as you like.
+        """Fit and plot ``result``; run it as often as you like. Returns the first fit
+        (all fits, one per quantity, are in ``result.fits``).
 
-        options: this experiment's analysis settings for this fit only, e.g.
-                 ``qspec.analyze(result, fit_on="phase")``, ``rabi.analyze(result, show=["I", "Q"])``,
-                 ``t1.analyze(result, fit_on="threshold")``, ``arabi.analyze(result, method="peak")``.
+        options: this experiment's analysis settings for this analysis only, e.g.
+                 ``fit_on=["I", "Q"]``, ``show=[...]``, ``method="min"``, ``fit_range=(lo, hi)``,
+                 ``p0={"f0": 4476.9}``, ``method="manual", value=...``.
         """
         exp = replace(self, **options) if options else self
-        try:
-            fit = exp.fit(result.data)
-        except Exception as err:                                 # noqa: BLE001 - keep going, show the data
-            warnings.warn(f"[{self.NAME}] fit failed: {err!r}")
-            fit = None
-        if fit:
-            _print_fit(self.NAME, fit)
-        figures = exp.plot(result.data, fit) if plot else []
-        result.fit, result.figures = fit, figures
+        fits = exp.fit_quantities(result.data)
+        for name, fit in fits.items():
+            _print_fit(self.NAME + (f" [{name}]" if name else ""), fit)
+        figures = exp.plot_all(result.data, fits) if plot else []
+        result.fits, result.fit, result.figures = fits, next(iter(fits.values()), None), figures
         if save and result.path:
-            save_analysis(result.path, fit, figures, options)
-        return fit
+            save_analysis(result.path, fits, figures, options)
+        return result.fit
 
     # -- step 3: write the calibration (asks first) ----------------------------------------
-    def update_calibration(self, store: CalibrationStore, result: Result, *, history: bool = True,
-                           confirm: bool = True, note: str = "") -> Calibration:
-        """Show what the fit would change in the latest calibration and, after a y/N prompt,
+    def update_calibration(self, store: CalibrationStore, result: Result, *, use: Optional[str] = None,
+                           history: bool = True, confirm: bool = True, note: str = "") -> Calibration:
+        """Show what the fit would change in the latest calibration and, after a prompt,
         write it to latest_calibration.json (and calibration_history.jsonl if history=True).
 
+        With several fits (fit_on=[...]) you are asked which one to save; ``use="Q"`` picks
+        one without asking. With confirm=False nothing is asked (the first fit is used).
         The changes are applied on top of the calibration currently in the store, so values
         calibrated since this experiment was created are kept. Returns the calibration to use
-        from now on (unchanged if you answer no).
+        from now on (unchanged if nothing is saved).
         """
         current = store.load()
-        if result.fit is None:
+        fits = result.fits or ({"": result.fit} if result.fit else {})
+        if not fits:
             print(f"[{self.NAME}] no fit to save: run analyze() first (or the fit failed)")
             return current
-        new = self.updated_calibration(result.fit, current)
-        changes = diff(current, new)
-        if not changes:
+        proposals = {name: diff(current, self.updated_calibration(fit, current)) for name, fit in fits.items()}
+        if not any(proposals.values()):
             print(f"[{self.NAME}] this experiment does not change the calibration")
             return current
-        print(f"[{self.NAME}] proposed calibration changes:")
-        for k, (old, val) in changes.items():
-            print(f"    {k:<28} {old}  ->  {val}")
-        if confirm:
-            answer = input(f"Write to {store.latest_path.name}"
-                           f"{' + history' if history else ''}? [y/N] ").strip().lower()
-            if answer not in ("y", "yes"):
+
+        if use is not None:
+            if use not in fits:
+                raise ValueError(f"no fit on {use!r}; available: {list(fits)}")
+            name = use
+        elif len(fits) > 1 and confirm:
+            print(f"[{self.NAME}] proposed calibration changes, per fit:")
+            for n, changes in proposals.items():
+                print(f"  fit on {n}:")
+                for k, (old, val) in changes.items():
+                    print(f"    {k:<28} {old}  ->  {val}")
+            answer = input(f"Which fit to save to {store.latest_path.name}{' + history' if history else ''}? "
+                           f"{list(fits)} (n = none) ").strip()
+            if answer not in fits:
                 print("Not saved.")
                 return current
-        store.save(new, source=self.NAME, data_path=result.path, history=history, note=note)
+            name, confirm = answer, False                   # already confirmed
+        else:
+            name = next(iter(fits))
+
+        changes = proposals[name]
+        if not changes:
+            print(f"[{self.NAME}] the fit on {name!r} does not change the calibration")
+            return current
+        if confirm:
+            print(f"[{self.NAME}] proposed calibration changes:")
+            for k, (old, val) in changes.items():
+                print(f"    {k:<28} {old}  ->  {val}")
+            answer = input(f"Write to {store.latest_path.name}{' + history' if history else ''}? [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                print("Not saved.")
+                return current
+        new = self.updated_calibration(fits[name], current)
+        store.save(new, source=self.NAME + (f" ({name})" if name else ""), data_path=result.path,
+                   history=history, note=note)
         return new
 
 
 ALL_IQ = ("I", "Q", "magnitude", "phase")
+QuantityList = Union[str, Sequence[str]]
+
+
+@dataclass
+class _Sweep1D(Experiment):
+    """Base for experiments with one swept variable (spectroscopy, Rabi, T1, Ramsey, ...).
+
+    Analysis options (fields; pass any of them to analyze() to change them for one analysis):
+      fit_on     quantity to fit, or a list to fit each: "I", "Q", "magnitude", "phase"
+      show       extra quantities to plot (each fitted quantity is always plotted)
+      method     "fit"    - fit the model (initial guesses automatic, or from p0)
+                 "min"    - no fit: take the x of the minimum within fit_range
+                 "max"    - no fit: take the x of the maximum within fit_range
+                 "manual" - no fit: use value=... as the result (then update as usual)
+      fit_range  (lo, hi) in plot units (the x axis of the figure): only these points are used
+      p0         initial guesses by parameter name, e.g. {"f0": 4476.9, "fwhm": 0.3}
+      value      the result for method="manual", in plot units
+    """
+    fit_on: QuantityList = "I"
+    show: Sequence[str] = ()
+    method: str = "fit"
+    fit_range: Optional[Tuple[float, float]] = None
+    p0: Optional[Dict[str, float]] = None
+    value: Optional[float] = None
+
+    X_KEY: ClassVar[str] = ""
+    X_LABEL: ClassVar[str] = ""
+    X_SCALE: ClassVar[float] = 1.0          # data units -> plot units (e.g. us -> ns)
+    EXTREMUM_OK: ClassVar[bool] = False     # do "min" / "max" make sense?
+    FIT_METHODS: ClassVar[Tuple[str, ...]] = ("fit",)
+
+    # -- per experiment --------------------------------------------------------------------
+    def fit_model(self, x, y, quantity: str) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def model(self, fit: Dict[str, Any], x) -> np.ndarray:
+        raise NotImplementedError
+
+    def from_value(self, x0: float) -> Dict[str, Any]:
+        """Fit-like result from a single x value (min / max / manual)."""
+        raise NotImplementedError(f"{self.NAME} does not support method='min'/'max'/'manual'")
+
+    def describe(self, fit: Dict[str, Any]) -> str:
+        return "Fit"
+
+    def markers(self, fit: Dict[str, Any]) -> List[float]:
+        """x positions (data units) to mark with a dashed line."""
+        return []
+
+    def plot_title(self) -> str:
+        return self.NAME
+
+    def curve(self, fit: Dict[str, Any], lo: float, hi: float):
+        xx = np.linspace(lo, hi, 1000)
+        return xx, self.model(fit, xx)
+
+    # -- machinery -------------------------------------------------------------------------
+    def quantities(self) -> List[str]:
+        return [self.fit_on] if isinstance(self.fit_on, str) else list(self.fit_on)
+
+    def _mask(self, x) -> np.ndarray:
+        if self.fit_range is None:
+            return np.ones(len(x), bool)
+        lo, hi = sorted(self.fit_range)
+        xs = np.asarray(x) * self.X_SCALE
+        return (xs >= lo) & (xs <= hi)
+
+    def fit_quantities(self, data):
+        methods = self.FIT_METHODS + ("min", "max", "manual")
+        if self.method not in methods:
+            raise ValueError(f"method must be one of {methods}")
+        x = np.asarray(data[self.X_KEY], float)
+        mask = self._mask(x)
+        if mask.sum() < 3 and self.method != "manual":
+            raise ValueError(f"fit_range {self.fit_range} keeps only {mask.sum()} points")
+        names = self.quantities()
+        if self.method == "manual":
+            if self.value is None:
+                raise ValueError("method='manual' needs value=...")
+            fit = self.from_value(self.value / self.X_SCALE)
+            fit.update(how="manual", fit_on=names[0])
+            return {names[0]: fit}
+        fits = {}
+        for q in names:
+            try:
+                y = self.quantity(data, q)[mask]
+                if self.method in self.FIT_METHODS:
+                    fit = self.fit_model(x[mask], y, q)
+                else:
+                    if not self.EXTREMUM_OK:
+                        raise ValueError(f"method={self.method!r} is not meaningful for {self.NAME}")
+                    k = int(np.argmin(y) if self.method == "min" else np.argmax(y))
+                    fit = self.from_value(x[mask][k])
+            except Exception as err:                         # noqa: BLE001 - other quantities may work
+                warnings.warn(f"[{self.NAME}] fit on {q} failed: {err!r}")
+                continue
+            fit.update(how=self.method, fit_on=q, x_range=[float(x[mask].min()), float(x[mask].max())])
+            fits[q] = fit
+        return fits
+
+    def plot_all(self, data, fits):
+        names = list(dict.fromkeys([*self.show, *self.quantities()]))
+        panels = [(n, self.quantity(data, n), an.QUANTITY_LABELS[n]) for n in names]
+        x = np.asarray(data[self.X_KEY], float)
+        overlays = {}
+        for q, fit in fits.items():
+            ov: Dict[str, Any] = {"label": self.describe(fit),
+                                  "vlines": [m * self.X_SCALE for m in self.markers(fit)]}
+            if fit.get("how") in self.FIT_METHODS:
+                c = self.curve(fit, *fit["x_range"])
+                if c is not None:
+                    ov["x"], ov["y"] = c[0] * self.X_SCALE, c[1]
+            overlays[q] = ov
+        return [an.plot_quantities(x * self.X_SCALE, panels, overlays, xlabel=self.X_LABEL,
+                                   title=self.plot_title(), span=self.fit_range)]
 
 
 # --------------------------------------------------------------------------------------
-# Resonator
+# Readout timing and resonator
 # --------------------------------------------------------------------------------------
 @dataclass
-class ResonatorSpectroscopy(Experiment):
+class TimeOfFlight(Experiment):
+    """Raw ADC trace of a readout pulse, captured from the ADC trigger (offset 0): the time the
+    pulse needs to reach the ADC -> readout.adc_trig_offset_us."""
+    NAME: ClassVar[str] = "TimeOfFlight"
+    freq_MHz: Optional[float] = None        # None: calibrated f_res
+    gain: Optional[int] = None              # None: calibrated readout gain
+    pulse_length_us: float = 1.0
+    window_us: float = 3.0                  # clipped to the decimated buffer
+    relax_delay_us: float = 1.0
+    reps: int = 1                           # the decimated buffer holds one shot
+    rounds: int = 1000                      # software averages
+    # analysis
+    edge_fraction: float = 0.5              # arrival = first sample above this fraction of the step
+    margin_us: float = 0.0                  # added to the arrival time for the new offset
+    value: Optional[float] = None           # set the arrival time (us) by hand instead
+
+    def acquire(self, soc, soccfg, progress=True):
+        ro = self.cal.readout
+        ro_ch = self.cal.hardware.ro_ch
+        max_us = 0.99 * soccfg.cycles2us(soccfg["readouts"][ro_ch]["buf_maxlen"], ro_ch=ro_ch)
+        window = min(self.window_us, max_us)
+        prog = ResonatorProgram(soccfg, self, ro.f_res if self.freq_MHz is None else self.freq_MHz,
+                                ro.gain if self.gain is None else self.gain, self.pulse_length_us,
+                                adc_trig_offset_us=0.0, relax_us=self.relax_delay_us, window_us=window)
+        t, I, Q = _acquire_trace(prog, soc, progress)
+        return dict(time_us=t, I=I, Q=Q)
+
+    def fit(self, data):
+        if self.value is not None:
+            return dict(arrival_us=float(self.value), how="manual",
+                        level=float(np.median(np.hypot(data["I"], data["Q"]))))
+        fit = an.find_arrival(data["time_us"], data["I"], data["Q"], self.edge_fraction)
+        fit["how"] = "edge"
+        return fit
+
+    def plot(self, data, fit):
+        return [an.plot_time_of_flight(data["time_us"], data["I"], data["Q"], fit)]
+
+    def updated_calibration(self, fit, cal):
+        return cal.with_readout(adc_trig_offset_us=round(float(fit["arrival_us"]) + self.margin_us, 4))
+
+
+@dataclass
+class ResonatorSpectroscopy(_Sweep1D):
     """One-tone transmission sweep -> readout.f_res. The Lorentzian is fitted to |S21|^2
-    (so it is always drawn on the magnitude panel)."""
+    (fit_on="magnitude"); method="min" works on any quantity."""
     NAME: ClassVar[str] = "ResonatorSpectroscopy"
     center_MHz: Optional[float] = None     # None: calibrated f_res
     span_MHz: float = 2.0
@@ -603,9 +801,13 @@ class ResonatorSpectroscopy(Experiment):
     relax_delay_us: float = 1.0
     reps: int = 10
     # analysis
-    fit_window_MHz: float = 3.0
+    fit_on: QuantityList = "magnitude"
     show: Sequence[str] = ("magnitude",)
-    fit_on: ClassVar[str] = "magnitude"
+    fit_window_MHz: float = 3.0            # Lorentzian fitted within this width around the dip
+
+    X_KEY: ClassVar[str] = "freq_MHz"
+    X_LABEL: ClassVar[str] = "Readout frequency (MHz)"
+    EXTREMUM_OK: ClassVar[bool] = True
 
     def frequencies(self) -> np.ndarray:
         c = self.cal.readout.f_res if self.center_MHz is None else self.center_MHz
@@ -620,18 +822,31 @@ class ResonatorSpectroscopy(Experiment):
             I[k], Q[k] = _acquire_point(prog, soc)
         return dict(freq_MHz=freqs, I=I, Q=Q)
 
-    def fit(self, data):
-        return an.fit_resonator_dip(data["freq_MHz"], data["I"], data["Q"], self.fit_window_MHz)
+    def fit_model(self, x, y, quantity):
+        if quantity != "magnitude":
+            raise ValueError("the resonator Lorentzian is fitted to the magnitude; "
+                             "use method='min'/'max' for other quantities")
+        return an.fit_resonator_dip(x, y, self.fit_window_MHz, self.p0)
 
-    def plot(self, data, fit):
-        ff = fy = None
-        title = f"Resonator spectroscopy, gain {self.gain}"
-        if fit:
-            ff = np.linspace(*fit["fit_range_MHz"], 1000)
-            fy = np.sqrt(an.lorentzian_power_dip(ff, *fit["popt"]))
-            title += f" | f0 = {fit['f0_MHz']:.4f} MHz, kappa = {fit['kappa_MHz']:.3f} MHz, Q_L = {fit['Q_L']:.0f}"
-        return [self.plot_sweep(data["freq_MHz"], data, fit, ff, fy, xlabel="Readout frequency (MHz)",
-                                title=title, vlines=[fit["f0_MHz"]] if fit else ())]
+    def model(self, fit, x):
+        return np.sqrt(np.clip(an.lorentzian_power_dip(x, *fit["popt"]), 0, None))
+
+    def curve(self, fit, lo, hi):
+        return super().curve(fit, *fit["fit_range_MHz"])
+
+    def from_value(self, x0):
+        return dict(f0_MHz=float(x0))
+
+    def describe(self, fit):
+        if "kappa_MHz" in fit:
+            return f"f0 = {fit['f0_MHz']:.4f} MHz, kappa = {fit['kappa_MHz']:.3f} MHz, Q_L = {fit['Q_L']:.0f}"
+        return f"f0 = {fit['f0_MHz']:.4f} MHz ({fit['how']})"
+
+    def markers(self, fit):
+        return [fit["f0_MHz"]]
+
+    def plot_title(self):
+        return f"Resonator spectroscopy, gain {self.gain}"
 
     def updated_calibration(self, fit, cal):
         return cal.with_readout(f_res=round(float(fit["f0_MHz"]), 4))
@@ -679,8 +894,9 @@ class Punchout(Experiment):
 # Qubit frequency
 # --------------------------------------------------------------------------------------
 @dataclass
-class QubitSpectroscopy(Experiment):
-    """Two-tone spectroscopy -> qubit.f_ge. Lorentzian (peak or dip) fitted to ``fit_on``."""
+class QubitSpectroscopy(_Sweep1D):
+    """Two-tone spectroscopy -> qubit.f_ge. Lorentzian (peak or dip) fitted to ``fit_on``.
+    Fit parameters (p0): f0, fwhm, A, offset."""
     NAME: ClassVar[str] = "QubitSpectroscopy"
     center_MHz: Optional[float] = None     # None: calibrated f_ge
     span_MHz: float = 10.0
@@ -690,8 +906,12 @@ class QubitSpectroscopy(Experiment):
     relax_delay_us: float = 0.0            # steady-state saturation: no need to wait for T1
     reps: int = 1000
     # analysis
-    fit_on: str = "magnitude"
+    fit_on: QuantityList = "magnitude"
     show: Sequence[str] = ("magnitude", "phase")
+
+    X_KEY: ClassVar[str] = "freq_MHz"
+    X_LABEL: ClassVar[str] = "Qubit drive frequency (MHz)"
+    EXTREMUM_OK: ClassVar[bool] = True
 
     def acquire(self, soc, soccfg, progress=True):
         c = self.cal.qubit.f_ge if self.center_MHz is None else self.center_MHz
@@ -701,20 +921,25 @@ class QubitSpectroscopy(Experiment):
         I, Q = _acquire_sweep(prog, soc, progress)
         return dict(freq_MHz=prog.freqs_MHz, I=I, Q=Q)
 
-    def fit(self, data):
-        fit = an.fit_lorentzian(data["freq_MHz"], self.quantity(data, self.fit_on))
-        fit["fit_on"] = self.fit_on
-        return fit
+    def fit_model(self, x, y, quantity):
+        return an.fit_lorentzian(x, y, self.p0)
 
-    def plot(self, data, fit):
-        f = data["freq_MHz"]
-        ff = np.linspace(f[0], f[-1], 1000) if fit else None
-        return [self.plot_sweep(
-            f, data, fit, ff, an.lorentzian(ff, *fit["popt"]) if fit else None,
-            xlabel="Qubit drive frequency (MHz)",
-            title=f"Two-tone (RO {self.cal.readout.f_res} MHz, drive gain {self.drive_gain})",
-            fit_label=f"f_ge = {fit['f0_MHz']:.3f} MHz, FWHM = {fit['fwhm_MHz'] * 1e3:.0f} kHz" if fit else "",
-            vlines=[fit["f0_MHz"]] if fit else ())]
+    def model(self, fit, x):
+        return an.lorentzian(x, *fit["popt"])
+
+    def from_value(self, x0):
+        return dict(f0_MHz=float(x0))
+
+    def describe(self, fit):
+        if "fwhm_MHz" in fit:
+            return f"f_ge = {fit['f0_MHz']:.3f} MHz, FWHM = {fit['fwhm_MHz'] * 1e3:.0f} kHz"
+        return f"f_ge = {fit['f0_MHz']:.3f} MHz ({fit['how']})"
+
+    def markers(self, fit):
+        return [fit["f0_MHz"]]
+
+    def plot_title(self):
+        return f"Two-tone (RO {self.cal.readout.f_res} MHz, drive gain {self.drive_gain})"
 
     def updated_calibration(self, fit, cal):
         return cal.with_qubit(f_ge=round(float(fit["f0_MHz"]), 4))
@@ -777,8 +1002,9 @@ class Chevron(Experiment):
 # Rabi / pulse calibration
 # --------------------------------------------------------------------------------------
 @dataclass
-class LengthRabi(Experiment):
-    """Pulse length sweep at fixed gain -> pi / pi-2 pulse lengths at that gain."""
+class LengthRabi(_Sweep1D):
+    """Pulse length sweep at fixed gain -> pi / pi-2 pulse lengths at that gain.
+    Fit parameters (p0): A, f (MHz), phi, tau (us), C. fit_range / value are in ns."""
     NAME: ClassVar[str] = "LengthRabi"
     gain: int = 5000
     start_us: float = 0.005
@@ -787,8 +1013,12 @@ class LengthRabi(Experiment):
     reps: int = 800
     update_pi_pulse: bool = True           # pi = (gain, t_pi), pi/2 = (gain, t_pi / 2)
     # analysis
-    fit_on: str = "I"
     show: Sequence[str] = ALL_IQ
+
+    X_KEY: ClassVar[str] = "length_us"
+    X_LABEL: ClassVar[str] = "Pulse length (ns)"
+    X_SCALE: ClassVar[float] = 1e3
+    EXTREMUM_OK: ClassVar[bool] = True     # min / max of the first oscillation = pi length
 
     def acquire(self, soc, soccfg, progress=True):
         cycles, t_us = _length_sweep_cycles(soccfg, self.cal.hardware.qubit_ch,
@@ -798,20 +1028,23 @@ class LengthRabi(Experiment):
             I[k], Q[k] = _acquire_point(LengthRabiProgram(soccfg, self, int(n), self.gain), soc)
         return dict(length_us=t_us, length_cycles=cycles, I=I, Q=Q)
 
-    def fit(self, data):
-        fit = an.fit_rabi(data["length_us"], self.quantity(data, self.fit_on))
-        fit["fit_on"] = self.fit_on
-        return fit
+    def fit_model(self, x, y, quantity):
+        return an.fit_rabi(x, y, self.p0)
 
-    def plot(self, data, fit):
-        t = data["length_us"]
-        tt = np.linspace(t[0], t[-1], 1000)
-        return [self.plot_sweep(
-            t * 1e3, data, fit, tt * 1e3, an.damped_cosine(tt, *fit["popt"]) if fit else None,
-            xlabel="Pulse length (ns)",
-            title=f"Length Rabi, gain {self.gain}, f_ge {self.cal.qubit.f_ge} MHz",
-            fit_label=f"pi = {fit['pi_length_us'] * 1e3:.1f} ns" if fit else "",
-            vlines=[fit["pi_length_us"] * 1e3] if fit else ())]
+    def model(self, fit, x):
+        return an.damped_cosine(x, *fit["popt"])
+
+    def from_value(self, x0):
+        return dict(pi_length_us=float(x0), pi2_length_us=float(x0) / 2)
+
+    def describe(self, fit):
+        return f"pi = {fit['pi_length_us'] * 1e3:.1f} ns ({fit['how']})"
+
+    def markers(self, fit):
+        return [fit["pi_length_us"]]
+
+    def plot_title(self):
+        return f"Length Rabi, gain {self.gain}, f_ge {self.cal.qubit.f_ge} MHz"
 
     def updated_calibration(self, fit, cal):
         if not self.update_pi_pulse:
@@ -822,8 +1055,11 @@ class LengthRabi(Experiment):
 
 
 @dataclass
-class AmplitudeRabi(Experiment):
-    """Gain sweep at fixed pulse length -> pi and pi/2 gains (both at that length)."""
+class AmplitudeRabi(_Sweep1D):
+    """Gain sweep at fixed pulse length -> pi and pi/2 gains (both at that length).
+    method="fit" (= "cosine"): C + A cos(a g + b g^2), parameters (p0) A, a, b, C;
+    method="peak": parabola around the first extremum; "min"/"max"/"manual": pi gain directly
+    (pi/2 = half of it)."""
     NAME: ClassVar[str] = "AmplitudeRabi"
     start_gain: int = 0
     step_gain: int = 200
@@ -832,9 +1068,12 @@ class AmplitudeRabi(Experiment):
     reps: int = 200
     update_pi_pulse: bool = True
     # analysis
-    method: str = "cosine"                     # "cosine" or "peak" (see analysis.fit_power_rabi)
-    fit_on: str = "I"
     show: Sequence[str] = ALL_IQ
+
+    X_KEY: ClassVar[str] = "gain"
+    X_LABEL: ClassVar[str] = "Qubit gain (DAC units)"
+    EXTREMUM_OK: ClassVar[bool] = True
+    FIT_METHODS: ClassVar[Tuple[str, ...]] = ("fit", "cosine", "peak")
 
     def length_us(self) -> float:
         return self.cal.qubit.pi_length_us if self.pulse_length_us is None else self.pulse_length_us
@@ -845,25 +1084,27 @@ class AmplitudeRabi(Experiment):
         I, Q = _acquire_sweep(prog, soc, progress)
         return dict(gain=prog.gains, I=I, Q=Q)
 
-    def fit(self, data):
-        fit = an.fit_power_rabi(data["gain"], self.quantity(data, self.fit_on), self.method)
-        fit["fit_on"] = self.fit_on
-        return fit
+    def fit_model(self, x, y, quantity):
+        return an.fit_power_rabi(x, y, "peak" if self.method == "peak" else "cosine", self.p0)
 
-    def plot(self, data, fit):
-        g = data["gain"]
-        gx = gy = None
-        if fit and fit["method"] == "cosine":
-            gx = np.linspace(g[0], g[-1], 1000)
-            gy = an.rabi_nonlinear(gx, *fit["popt"])
-        elif fit:
+    def curve(self, fit, lo, hi):
+        if fit.get("method") == "peak":
             gx = np.linspace(*fit["window"], 100)
-            gy = np.polyval(fit["parabola"], gx)
-        return [self.plot_sweep(
-            g, data, fit, gx, gy, xlabel="Qubit gain (DAC units)",
-            title=f"Amplitude Rabi @ {self.length_us() * 1e3:.0f} ns",
-            fit_label=f"pi = {fit['pi_gain']:.0f}, pi/2 = {fit['pi2_gain']:.0f} ({fit['method']})" if fit else "",
-            vlines=[fit["pi2_gain"], fit["pi_gain"]] if fit else ())]
+            return gx, np.polyval(fit["parabola"], gx)
+        gx = np.linspace(lo, hi, 1000)
+        return gx, an.rabi_nonlinear(gx, *fit["popt"])
+
+    def from_value(self, x0):
+        return dict(pi_gain=float(x0), pi2_gain=float(x0) / 2)
+
+    def describe(self, fit):
+        return f"pi = {fit['pi_gain']:.0f}, pi/2 = {fit['pi2_gain']:.0f} ({fit.get('method', fit['how'])})"
+
+    def markers(self, fit):
+        return [fit["pi2_gain"], fit["pi_gain"]]
+
+    def plot_title(self):
+        return f"Amplitude Rabi @ {self.length_us() * 1e3:.0f} ns"
 
     def updated_calibration(self, fit, cal):
         if not self.update_pi_pulse:
@@ -951,6 +1192,18 @@ class PulseTrainCalibration(Experiment):
 # --------------------------------------------------------------------------------------
 # Readout discrimination
 # --------------------------------------------------------------------------------------
+def _single_shot_update(cal: Calibration, fit: Dict[str, Any], **readout_changes) -> Calibration:
+    return cal.with_readout(angle_rad=round(fit["angle_rad"], 6), threshold=round(fit["threshold"], 6),
+                            fidelity=round(fit["fidelity"], 5), p_e_given_g=round(fit["p_e_given_g"], 5),
+                            p_g_given_e=round(fit["p_g_given_e"], 5), **readout_changes)
+
+
+def _ge_shots(exp: Experiment, soccfg, soc, progress: bool = False):
+    Ig, Qg = _acquire_shots(StateProgram(soccfg, exp, excited=False), soc, progress)
+    Ie, Qe = _acquire_shots(StateProgram(soccfg, exp, excited=True), soc, progress)
+    return Ig, Qg, Ie, Qe
+
+
 @dataclass
 class SingleShot(Experiment):
     """Shots in |g> and |e> -> readout angle, threshold, fidelity and assignment errors."""
@@ -960,8 +1213,7 @@ class SingleShot(Experiment):
     bins: int = 100
 
     def acquire(self, soc, soccfg, progress=True):
-        Ig, Qg = _acquire_shots(StateProgram(soccfg, self, excited=False), soc)
-        Ie, Qe = _acquire_shots(StateProgram(soccfg, self, excited=True), soc)
+        Ig, Qg, Ie, Qe = _ge_shots(self, soccfg, soc, progress)
         return dict(Ig=Ig, Qg=Qg, Ie=Ie, Qe=Qe)
 
     def fit(self, data):
@@ -971,17 +1223,110 @@ class SingleShot(Experiment):
         return [an.plot_single_shot(data["Ig"], data["Qg"], data["Ie"], data["Qe"], fit)] if fit else []
 
     def updated_calibration(self, fit, cal):
-        return cal.with_readout(angle_rad=round(fit["angle_rad"], 6), threshold=round(fit["threshold"], 6),
-                                fidelity=round(fit["fidelity"], 5),
-                                p_e_given_g=round(fit["p_e_given_g"], 5),
-                                p_g_given_e=round(fit["p_g_given_e"], 5))
+        return _single_shot_update(cal, fit)
+
+
+@dataclass
+class ReadoutGainLength(Experiment):
+    """Single-shot fidelity on a grid of readout gain x readout length. The update writes the
+    best gain and length together with that point's angle / threshold / fidelity."""
+    NAME: ClassVar[str] = "ReadoutGainLength"
+    gains: List[int] = field(default_factory=lambda: [200, 400, 600, 800, 1000, 1500, 2000, 3000])
+    lengths_us: List[float] = field(default_factory=lambda: [1.0, 2.0, 3.0, 4.0, 6.0, 8.0])
+    reps: int = 2000                        # shots per state per point
+    # analysis
+    bins: int = 100
+
+    def acquire(self, soc, soccfg, progress=True):
+        shape = (len(self.gains), len(self.lengths_us), self.reps)
+        Ig, Qg, Ie, Qe = (np.zeros(shape) for _ in range(4))
+        grid = [(i, j) for i in range(len(self.gains)) for j in range(len(self.lengths_us))]
+        for i, j in tqdm(grid, desc=self.NAME, disable=not progress):
+            point = self.sub(self.cal.with_readout(gain=int(self.gains[i]), length_us=float(self.lengths_us[j])))
+            Ig[i, j], Qg[i, j], Ie[i, j], Qe[i, j] = _ge_shots(point, soccfg, soc)
+        return dict(gains=np.asarray(self.gains), lengths_us=np.asarray(self.lengths_us),
+                    Ig=Ig, Qg=Qg, Ie=Ie, Qe=Qe)
+
+    def fit(self, data):
+        ng, nl = data["Ig"].shape[:2]
+        F = np.zeros((ng, nl))
+        for i in range(ng):
+            for j in range(nl):
+                F[i, j] = an.single_shot(data["Ig"][i, j], data["Qg"][i, j], data["Ie"][i, j],
+                                         data["Qe"][i, j], bins=self.bins)["fidelity"]
+        i, j = np.unravel_index(int(np.argmax(F)), F.shape)
+        best = an.single_shot(data["Ig"][i, j], data["Qg"][i, j], data["Ie"][i, j], data["Qe"][i, j],
+                              bins=self.bins)
+        best.pop("rotated")
+        return dict(best_gain=int(data["gains"][i]), best_length_us=float(data["lengths_us"][j]),
+                    best_fidelity=float(F[i, j]), fidelity=F, best=best)
+
+    def plot(self, data, fit):
+        if fit is None:
+            return []
+        return [an.plot_fidelity_map(data["gains"], data["lengths_us"], fit["fidelity"],
+                                     (fit["best_gain"], fit["best_length_us"]),
+                                     title=f"Readout fidelity, f_res {self.cal.readout.f_res} MHz | "
+                                           f"best {fit['best_fidelity'] * 100:.1f}%")]
+
+    def updated_calibration(self, fit, cal):
+        return _single_shot_update(cal, fit["best"], gain=fit["best_gain"], length_us=fit["best_length_us"])
+
+
+@dataclass
+class ReadoutFrequency(Experiment):
+    """Single-shot fidelity vs readout frequency. The update writes the best frequency together
+    with that point's angle / threshold / fidelity."""
+    NAME: ClassVar[str] = "ReadoutFrequency"
+    center_MHz: Optional[float] = None      # None: calibrated f_res
+    span_MHz: float = 1.0
+    points: int = 21
+    reps: int = 2000                        # shots per state per point
+    # analysis
+    bins: int = 100
+
+    def acquire(self, soc, soccfg, progress=True):
+        c = self.cal.readout.f_res if self.center_MHz is None else self.center_MHz
+        freqs = np.linspace(c - self.span_MHz / 2, c + self.span_MHz / 2, self.points)
+        Ig, Qg, Ie, Qe = (np.zeros((len(freqs), self.reps)) for _ in range(4))
+        for k, f in enumerate(tqdm(freqs, desc=self.NAME, disable=not progress)):
+            Ig[k], Qg[k], Ie[k], Qe[k] = _ge_shots(self.sub(self.cal.with_readout(f_res=float(f))), soccfg, soc)
+        return dict(freq_MHz=freqs, Ig=Ig, Qg=Qg, Ie=Ie, Qe=Qe)
+
+    def fit(self, data):
+        fits = [an.single_shot(data["Ig"][k], data["Qg"][k], data["Ie"][k], data["Qe"][k], bins=self.bins)
+                for k in range(len(data["freq_MHz"]))]
+        F = np.array([f["fidelity"] for f in fits])
+        k = int(np.argmax(F))
+        best = fits[k]
+        best.pop("rotated")
+        return dict(best_freq_MHz=float(data["freq_MHz"][k]), best_fidelity=float(F[k]), fidelity=F, best=best)
+
+    def plot(self, data, fit):
+        if fit is None:
+            return []
+        fig, ax = plt.subplots(figsize=(10, 4.5))
+        ax.plot(data["freq_MHz"], fit["fidelity"] * 100, "o-")
+        ax.axvline(fit["best_freq_MHz"], ls="--", c="r",
+                   label=f"best {fit['best_freq_MHz']:.4f} MHz ({fit['best_fidelity'] * 100:.1f}%)")
+        ax.set_xlabel("Readout frequency (MHz)")
+        ax.set_ylabel("Fidelity (%)")
+        ax.set_title(f"Readout fidelity vs frequency (gain {self.cal.readout.gain}, "
+                     f"{self.cal.readout.length_us} us)")
+        ax.grid(alpha=0.4)
+        ax.legend()
+        fig.tight_layout()
+        return [fig]
+
+    def updated_calibration(self, fit, cal):
+        return _single_shot_update(cal, fit["best"], f_res=round(fit["best_freq_MHz"], 4))
 
 
 # --------------------------------------------------------------------------------------
 # Coherence (after single shot): three ways to read the qubit state
 # --------------------------------------------------------------------------------------
 @dataclass
-class _StateReadoutSweep(Experiment):
+class _StateReadoutSweep(_Sweep1D):
     """Base for experiments run after the single-shot calibration (T1, Ramsey, echo, CPMG).
 
     Besides the averaged I and Q, the acquisition records (by default)
@@ -996,18 +1341,17 @@ class _StateReadoutSweep(Experiment):
     measure_references: bool = True        # needed for "population"
     save_shots: bool = True                # needed for "threshold"
     # analysis
-    fit_on: str = "I"
-    show: Sequence[str] = ()               # extra panels; the fit_on quantity is always shown
     mitigate_readout: bool = False         # "threshold": undo readout errors (p_e_given_g, p_g_given_e)
 
-    def _acquire_state_sweep(self, prog, soc, soccfg, progress) -> Dict[str, Any]:
+    def _acquire_state_sweep(self, prog, soc, soccfg, progress, suffix: str = "",
+                             references: Optional[bool] = None) -> Dict[str, Any]:
         if self.save_shots:
             I, Q, sI, sQ = _acquire_sweep_shots(prog, soc, progress)
-            data: Dict[str, Any] = dict(I=I, Q=Q, shots_I=sI, shots_Q=sQ)
+            data: Dict[str, Any] = {"I" + suffix: I, "Q" + suffix: Q, "shots_I" + suffix: sI, "shots_Q" + suffix: sQ}
         else:
             I, Q = _acquire_sweep(prog, soc, progress)
-            data = dict(I=I, Q=Q)
-        if self.measure_references:
+            data = {"I" + suffix: I, "Q" + suffix: Q}
+        if self.measure_references if references is None else references:
             data["ref_g"] = np.array(_acquire_point(StateProgram(soccfg, self, excited=False), soc))
             data["ref_e"] = np.array(_acquire_point(StateProgram(soccfg, self, excited=True), soc))
         return data
@@ -1016,41 +1360,50 @@ class _StateReadoutSweep(Experiment):
         if name == "population":
             if "ref_g" not in data:
                 raise ValueError("'population' needs the |g>/|e> references: measure with measure_references=True")
-            return an.normalized_population(data["I"], data["Q"], data["ref_g"], data["ref_e"])
+            return an.normalized_population(data["I" + suffix], data["Q" + suffix], data["ref_g"], data["ref_e"])
         if name == "threshold":
             ro = self.cal.readout
-            if "shots_I" not in data:
+            if "shots_I" + suffix not in data:
                 raise ValueError("'threshold' needs the single shots: measure with save_shots=True")
             if ro.threshold is None:
                 raise ValueError("'threshold' needs a single-shot calibration (readout.threshold is None)")
-            p = an.excited_population(data["shots_I"], data["shots_Q"], ro.angle_rad, ro.threshold).mean(axis=-1)
+            p = an.excited_population(data["shots_I" + suffix], data["shots_Q" + suffix],
+                                      ro.angle_rad, ro.threshold).mean(axis=-1)
             return an.mitigate_population(p, ro.p_e_given_g, ro.p_g_given_e) if self.mitigate_readout else p
         return super().quantity(data, name, suffix)
 
 
 @dataclass
 class T1(_StateReadoutSweep):
+    """pi pulse, wait, read out -> qubit.t1_us. Fit parameters (p0): A, T (us), C."""
     NAME: ClassVar[str] = "T1"
     start_us: float = 0.0
     step_us: float = 10.0
     expts: int = 50
     reps: int = 1000
 
+    X_KEY: ClassVar[str] = "wait_us"
+    X_LABEL: ClassVar[str] = "Delay (us)"
+
     def acquire(self, soc, soccfg, progress=True):
         prog = T1Program(soccfg, self, self.start_us, self.step_us, self.expts)
         return dict(wait_us=prog.wait_us, **self._acquire_state_sweep(prog, soc, soccfg, progress))
 
-    def fit(self, data):
-        fit = an.fit_exp_decay(data["wait_us"], self.quantity(data, self.fit_on))
-        fit["fit_on"] = self.fit_on
-        return fit
+    def fit_model(self, x, y, quantity):
+        return an.fit_exp_decay(x, y, self.p0)
 
-    def plot(self, data, fit):
-        t = data["wait_us"]
-        tt = np.linspace(t[0], t[-1], 500)
-        return [self.plot_sweep(t, data, fit, tt, an.exp_decay(tt, *fit["popt"]) if fit else None,
-                                xlabel="Delay (us)", title="T1",
-                                fit_label=f"T1 = {fit['T_us']:.1f} +- {fit['T_err_us']:.1f} us" if fit else "")]
+    def model(self, fit, x):
+        return an.exp_decay(x, *fit["popt"])
+
+    def from_value(self, x0):
+        return dict(T_us=float(x0))
+
+    def describe(self, fit):
+        err = f" +- {fit['T_err_us']:.1f}" if "T_err_us" in fit else ""
+        return f"T1 = {fit['T_us']:.1f}{err} us ({fit['how']})"
+
+    def plot_title(self):
+        return "T1"
 
     def updated_calibration(self, fit, cal):
         return cal.with_qubit(t1_us=round(float(fit["T_us"]), 3))
@@ -1058,7 +1411,8 @@ class T1(_StateReadoutSweep):
 
 @dataclass
 class _FreeEvolution(_StateReadoutSweep):
-    """Shared by Ramsey / HahnEcho / CPMG (see FreeEvolutionProgram). tau = total free evolution."""
+    """Shared by Ramsey / HahnEcho / CPMG (see FreeEvolutionProgram). tau = total free evolution.
+    Fit parameters (p0): A, T2 (us), f (MHz), phi, C, n (stretch=True)."""
     start_us: float = 0.0
     step_us: float = 0.4
     expts: int = 101
@@ -1068,6 +1422,9 @@ class _FreeEvolution(_StateReadoutSweep):
     # analysis
     stretch: bool = False                  # fit the envelope exponent too
 
+    X_KEY: ClassVar[str] = "tau_us"
+    X_LABEL: ClassVar[str] = "Total free evolution tau (us)"
+
     def n_pi(self) -> int:
         raise NotImplementedError
 
@@ -1076,51 +1433,137 @@ class _FreeEvolution(_StateReadoutSweep):
                                     self.start_us, self.step_us, self.expts)
         return dict(tau_us=prog.tau_us, **self._acquire_state_sweep(prog, soc, soccfg, progress))
 
-    def fit(self, data):
-        t, y = data["tau_us"], self.quantity(data, self.fit_on)
+    def fit_model(self, x, y, quantity):
         if self.detuning_MHz == 0:
-            fit = an.fit_exp_decay(t, y)
-            return dict(T2_us=fit["T_us"], T2_err_us=fit["T_err_us"], fringe_MHz=0.0, popt=fit["popt"],
-                        model="exp", fit_on=self.fit_on)
-        fit = an.fit_decaying_cosine(t, y, self.detuning_MHz, stretch=self.stretch)
+            fit = an.fit_exp_decay(x, y, self.p0)
+            return dict(T2_us=fit["T_us"], T2_err_us=fit["T_err_us"], fringe_MHz=0.0, popt=fit["popt"], model="exp")
+        fit = an.fit_decaying_cosine(x, y, self.detuning_MHz, stretch=self.stretch, p0=self.p0)
         fit["model"] = "cos"
-        fit["fit_on"] = self.fit_on
         fit["qubit_offset_MHz"] = abs(fit["fringe_MHz"] - self.detuning_MHz)   # sign is ambiguous
         return fit
 
-    def plot(self, data, fit):
-        t = data["tau_us"]
-        tt = np.linspace(t[0], t[-1], 2000)
-        curve, label = None, ""
-        if fit:
-            curve = an.exp_decay(tt, *fit["popt"]) if fit["model"] == "exp" else an.decaying_cosine_curve(tt, fit)
-            label = f"T2 = {fit['T2_us']:.2f} +- {fit['T2_err_us']:.2f} us"
-            if fit["model"] == "cos":
-                label += f", fringe {fit['fringe_MHz'] * 1e3:.0f} kHz"
-        return [self.plot_sweep(t, data, fit, tt, curve, xlabel="Total free evolution tau (us)",
-                                title=f"{self.NAME} (N = {self.n_pi()}, detuning {self.detuning_MHz * 1e3:.0f} kHz)",
-                                fit_label=label)]
+    def model(self, fit, x):
+        return an.exp_decay(x, *fit["popt"]) if fit["model"] == "exp" else an.decaying_cosine_curve(x, fit)
+
+    def from_value(self, x0):
+        return dict(T2_us=float(x0))
+
+    def describe(self, fit):
+        label = f"T2 = {fit['T2_us']:.2f}" + (f" +- {fit['T2_err_us']:.2f}" if "T2_err_us" in fit else "") + " us"
+        if fit.get("model") == "cos":
+            label += f", fringe {fit['fringe_MHz'] * 1e3:.0f} kHz"
+        return label + f" ({fit['how']})"
+
+    def plot_title(self):
+        return f"{self.NAME} (N = {self.n_pi()}, detuning {self.detuning_MHz * 1e3:.0f} kHz)"
 
 
 @dataclass
 class Ramsey(_FreeEvolution):
     """pi/2 - tau - pi/2 -> qubit.t2_star_us. The fringe offset from the set detuning is the
-    qubit frequency error (printed, not applied: its sign is ambiguous)."""
+    qubit frequency error, printed but not applied (its sign is ambiguous; RamseyFrequency
+    measures it with a known sign)."""
     NAME: ClassVar[str] = "Ramsey"
     reps: int = 2000
 
     def n_pi(self) -> int:
         return 0
 
-    def fit(self, data):
-        fit = super().fit(data)
+    def fit_model(self, x, y, quantity):
+        fit = super().fit_model(x, y, quantity)
         if "qubit_offset_MHz" in fit:
             print(f"[Ramsey] fringe {fit['fringe_MHz'] * 1e3:.1f} kHz vs set {self.detuning_MHz * 1e3:.0f} kHz:"
-                  f" qubit is {fit['qubit_offset_MHz'] * 1e3:.1f} kHz from f_ge (sign: rerun with -detuning)")
+                  f" qubit is {fit['qubit_offset_MHz'] * 1e3:.1f} kHz from f_ge (use RamseyFrequency for the sign)")
         return fit
 
     def updated_calibration(self, fit, cal):
         return cal.with_qubit(t2_star_us=round(float(fit["T2_us"]), 3))
+
+
+@dataclass
+class RamseyFrequency(_StateReadoutSweep):
+    """Fine qubit frequency from two Ramsey measurements with the drive really detuned by
+    +detuning and -detuning (no virtual Z). With the qubit at f_ge + delta the fringes are at
+        f_plus = |detuning - delta|,   f_minus = |detuning + delta|
+    so delta = (f_minus - f_plus) / 2, with a definite sign (valid while |delta| < detuning).
+    -> qubit.f_ge. Fit parameters (p0): A, T2, f, phi, C."""
+    NAME: ClassVar[str] = "RamseyFrequency"
+    start_us: float = 0.0
+    step_us: float = 0.2
+    expts: int = 101
+    detuning_MHz: float = 0.5              # drive detuning (keep > the expected frequency error)
+    reps: int = 1000
+
+    X_KEY: ClassVar[str] = "tau_us"
+    X_LABEL: ClassVar[str] = "Ramsey delay tau (us)"
+    SIDES: ClassVar[Dict[str, int]] = {"_plus": +1, "_minus": -1}
+
+    def acquire(self, soc, soccfg, progress=True):
+        data: Dict[str, Any] = {}
+        f0 = self.cal.qubit.f_ge
+        for suffix, sign in self.SIDES.items():
+            detuned = self.sub(self.cal.with_qubit(f_ge=f0 + sign * self.detuning_MHz))
+            prog = FreeEvolutionProgram(soccfg, detuned, 0, 0.0, 0.0, self.start_us, self.step_us, self.expts)
+            data["tau_us"] = prog.tau_us
+            data.update(self._acquire_state_sweep(prog, soc, soccfg, progress, suffix,
+                                                  references=self.measure_references and sign < 0))
+        return data
+
+    def fit_quantities(self, data):
+        if self.method != "fit":
+            raise ValueError("RamseyFrequency only supports method='fit'")
+        x = np.asarray(data["tau_us"], float)
+        mask = self._mask(x)
+        fits = {}
+        for q in self.quantities():
+            try:
+                side = {s: an.fit_decaying_cosine(x[mask], self.quantity(data, q, s)[mask], self.detuning_MHz,
+                                                  p0=self.p0) for s in self.SIDES}
+            except Exception as err:                         # noqa: BLE001
+                warnings.warn(f"[{self.NAME}] fit on {q} failed: {err!r}")
+                continue
+            f_plus, f_minus = side["_plus"]["fringe_MHz"], side["_minus"]["fringe_MHz"]
+            delta = (f_minus - f_plus) / 2
+            fit = dict(delta_MHz=float(delta), f_ge_MHz=float(self.cal.qubit.f_ge + delta),
+                       f_plus_MHz=float(f_plus), f_minus_MHz=float(f_minus),
+                       consistency_MHz=float(f_plus + f_minus - 2 * self.detuning_MHz),
+                       T2_star_us=float(np.mean([side[s]["T2_us"] for s in side])),
+                       popt_plus=side["_plus"]["popt"], popt_minus=side["_minus"]["popt"],
+                       how="fit", fit_on=q, x_range=[float(x[mask].min()), float(x[mask].max())])
+            if abs(fit["consistency_MHz"]) > 0.2 * self.detuning_MHz:
+                warnings.warn(f"[{self.NAME}] f_plus + f_minus differs from 2*detuning by "
+                              f"{fit['consistency_MHz'] * 1e3:.0f} kHz: |error| may exceed the detuning, "
+                              f"rerun with a larger detuning_MHz")
+            fits[q] = fit
+        return fits
+
+    def plot_all(self, data, fits):
+        names = list(dict.fromkeys([*self.show, *self.quantities()]))
+        fig, axs = plt.subplots(len(names), 1, figsize=(10, 1.2 + 2.8 * len(names)), sharex=True, squeeze=False)
+        t = np.asarray(data["tau_us"], float)
+        for ax, q in zip(axs[:, 0], names):
+            for (suffix, sign), color in zip(self.SIDES.items(), ("tab:blue", "tab:green")):
+                ax.plot(t, self.quantity(data, q, suffix), "o-", ms=3, lw=0.8, color=color,
+                        label=f"drive {'+' if sign > 0 else '-'}{self.detuning_MHz * 1e3:.0f} kHz")
+                fit = fits.get(q)
+                if fit:
+                    tt = np.linspace(*fit["x_range"], 1500)
+                    ax.plot(tt, an.decaying_cosine_curve(tt, {"popt": fit["popt" + suffix]}), "-", color="r", lw=1.2)
+            if fits.get(q):
+                f = fits[q]
+                ax.set_title(f"{q}: delta = {f['delta_MHz'] * 1e3:+.1f} kHz -> f_ge = {f['f_ge_MHz']:.4f} MHz", fontsize=10)
+            if self.fit_range is not None:
+                ax.axvspan(*self.fit_range, color="tab:orange", alpha=0.12)
+            ax.set_ylabel(an.QUANTITY_LABELS[q])
+            ax.grid(alpha=0.4)
+            ax.legend(fontsize=9)
+        axs[-1, 0].set_xlabel(self.X_LABEL)
+        fig.suptitle(f"Ramsey frequency calibration (f_ge {self.cal.qubit.f_ge} MHz)")
+        fig.tight_layout()
+        return [fig]
+
+    def updated_calibration(self, fit, cal):
+        return cal.with_qubit(f_ge=round(float(fit["f_ge_MHz"]), 4))
 
 
 @dataclass
@@ -1154,67 +1597,110 @@ class CPMG(_FreeEvolution):
 # --------------------------------------------------------------------------------------
 # Tomography
 # --------------------------------------------------------------------------------------
+MAGIC_STATE = tuple(np.ones(3) / np.sqrt(3))          # Bloch vector (1, 1, 1)/sqrt(3)
+
+
 @dataclass
 class StateTomography(Experiment):
-    """Single-qubit state tomography with thresholded single shots (records every shot's I, Q).
+    """Single-qubit state tomography (records every shot's I, Q and |g>/|e> references).
 
-    The state is prepared with one pulse (default: the calibrated pi/2 about X, which should
-    give the Bloch vector (0, -1, 0)), then measured along z, x (pi/2 about Y first) and
-    y (pi/2 about X first). Requires a SingleShot calibration (threshold).
+    The state is prepared with one rotation of |0>: give ``target_bloch`` (e.g. (1, 0, 0) for
+    +x, MAGIC_STATE) or the rotation directly (prep_angle_deg about the equatorial axis at
+    prep_phase_deg: 0 = X, 90 = Y). 90 and 180 deg use the calibrated pi/2 and pi pulses,
+    other angles scale the pi gain linearly. Then each of z, x (pi/2 about Y first) and
+    y (pi/2 about X first) is read out:
         <z> = 1 - 2 P_e(z),  <x> = 2 P_e(x) - 1,  <y> = 1 - 2 P_e(y)
+
+    fit_on: "threshold" (single-shot threshold) and/or "population" (averaged IQ normalised
+    between the |g> and |e> references, no threshold needed).
     """
     NAME: ClassVar[str] = "StateTomography"
-    prep_gain: Optional[int] = None         # None: calibrated pi/2 gain; 0: no pulse (|g>)
-    prep_length_us: Optional[float] = None  # None: calibrated pi/2 length
-    prep_phase_deg: float = 0.0             # rotation axis of the preparation pulse
+    target_bloch: Optional[Sequence[float]] = None   # sets the preparation (overrides prep_*)
+    prep_angle_deg: float = 90.0
+    prep_phase_deg: float = 0.0
     x_phase_deg: float = 90.0               # phase of the pi/2 that maps x -> z
     y_phase_deg: float = 0.0                # phase of the pi/2 that maps y -> z
+    measure_references: bool = True
     reps: int = 2000                        # shots per basis
     # analysis
-    mitigate_readout: bool = True           # correct with p_e_given_g / p_g_given_e
+    fit_on: QuantityList = "threshold"
+    mitigate_readout: bool = True           # "threshold": correct with p_e_given_g / p_g_given_e
 
     SIGNS: ClassVar[Dict[str, int]] = {"z": -1, "x": +1, "y": -1}   # <s> = SIGNS[s] * (2 P_e - 1)
 
+    def rotation(self) -> Tuple[float, float]:
+        if self.target_bloch is not None:
+            return an.rotation_for_bloch(self.target_bloch)
+        return float(self.prep_angle_deg), float(self.prep_phase_deg)
+
+    def expected_bloch(self) -> np.ndarray:
+        return an.bloch_from_rotation(*self.rotation())
+
+    def prep_pulse(self) -> Optional[Tuple[int, float, float]]:
+        """(gain, length_us, phase_deg) of the preparation pulse, None for |0>."""
+        angle, phase = self.rotation()
+        q = self.cal.qubit
+        if angle < 1e-6:
+            return None
+        if abs(angle - 90) < 1e-6:
+            return q.pi2_gain, q.pi2_length_us, phase
+        if abs(angle - 180) < 1e-6:
+            return q.pi_gain, q.pi_length_us, phase
+        gain = int(round(q.pi_gain * angle / 180))
+        if gain > MAX_GAIN:
+            raise ValueError(f"rotation of {angle:.1f} deg needs gain {gain} > {MAX_GAIN}")
+        return gain, q.pi_length_us, phase
+
     def acquire(self, soc, soccfg, progress=True):
-        if self.cal.readout.threshold is None:
-            raise RuntimeError("StateTomography needs a readout threshold: run SingleShot first")
-        data = {}
+        data: Dict[str, Any] = {}
         for basis in tqdm("zxy", desc=self.NAME, disable=not progress):
             data[f"I_{basis}"], data[f"Q_{basis}"] = _acquire_shots(TomographyProgram(soccfg, self, basis), soc)
+        if self.measure_references:
+            data["ref_g"] = np.array(_acquire_point(StateProgram(soccfg, self, excited=False), soc))
+            data["ref_e"] = np.array(_acquire_point(StateProgram(soccfg, self, excited=True), soc))
         return data
 
-    def fit(self, data):
+    def _p_excited(self, data, basis: str, mode: str) -> float:
         ro = self.cal.readout
-        out: Dict[str, Any] = {}
-        for basis in "zxy":
-            p = an.excited_population(data[f"I_{basis}"], data[f"Q_{basis}"], ro.angle_rad, ro.threshold).mean()
-            if self.mitigate_readout:
-                p = float(np.clip(an.mitigate_population(p, ro.p_e_given_g, ro.p_g_given_e), 0, 1))
-            out[f"P_e_{basis}"] = float(p)
-            out[basis] = self.SIGNS[basis] * (2 * p - 1)
-        r = np.array([out["x"], out["y"], out["z"]])
-        out["bloch"] = r
-        out["length"] = float(np.linalg.norm(r))
-        out["purity"] = float((1 + r @ r) / 2)
-        return out
+        I, Q = data[f"I_{basis}"], data[f"Q_{basis}"]
+        if mode == "threshold":
+            if ro.threshold is None:
+                raise ValueError("'threshold' needs a single-shot calibration (readout.threshold is None)")
+            p = an.excited_population(I, Q, ro.angle_rad, ro.threshold).mean()
+            return float(an.mitigate_population(p, ro.p_e_given_g, ro.p_g_given_e)) if self.mitigate_readout else float(p)
+        if mode == "population":
+            if "ref_g" not in data:
+                raise ValueError("'population' needs the |g>/|e> references: measure with measure_references=True")
+            return float(an.normalized_population(np.mean(I), np.mean(Q), data["ref_g"], data["ref_e"]))
+        raise ValueError("fit_on must be 'threshold' and/or 'population'")
 
-    def plot(self, data, fit):
-        if not fit:
+    def fit_quantities(self, data):
+        names = [self.fit_on] if isinstance(self.fit_on, str) else list(self.fit_on)
+        target = self.expected_bloch()
+        fits = {}
+        for mode in names:
+            try:
+                out: Dict[str, Any] = {"fit_on": mode}
+                for basis in "zxy":
+                    p = self._p_excited(data, basis, mode)
+                    out[f"P_e_{basis}"] = p
+                    out[basis] = self.SIGNS[basis] * (2 * p - 1)
+            except Exception as err:                         # noqa: BLE001
+                warnings.warn(f"[{self.NAME}] {mode} failed: {err!r}")
+                continue
+            r = np.array([out["x"], out["y"], out["z"]])
+            length = float(np.linalg.norm(r))
+            r_phys = r / max(length, 1.0)          # noise can push |r| past 1: scale back onto the sphere
+            out.update(bloch=r, length=length, bloch_physical=r_phys, target=target,
+                       purity=float((1 + r_phys @ r_phys) / 2),
+                       state_fidelity=float((1 + r_phys @ target) / 2))
+            fits[mode] = out
+        return fits
+
+    def plot_all(self, data, fits):
+        if not fits:
             return []
-        fig, axs = plt.subplots(1, 2, figsize=(11, 4.5))
-        axs[0].bar(["<x>", "<y>", "<z>"], fit["bloch"], color=["tab:blue", "tab:orange", "tab:green"])
-        axs[0].set_ylim(-1.05, 1.05)
-        axs[0].axhline(0, c="k", lw=0.8)
-        axs[0].set_title(f"|r| = {fit['length']:.3f}, purity = {fit['purity']:.3f}")
-        axs[0].grid(axis="y", alpha=0.4)
-        circle = np.linspace(0, 2 * np.pi, 200)
-        axs[1].plot(np.cos(circle), np.sin(circle), "k-", lw=0.8)
-        axs[1].plot([0, fit["x"]], [0, fit["y"]], "r-o", label="xy projection")
-        axs[1].set_xlabel("<x>")
-        axs[1].set_ylabel("<y>")
-        axs[1].axis("equal")
-        axs[1].grid(alpha=0.4)
-        axs[1].legend()
-        fig.suptitle("State tomography")
-        fig.tight_layout()
-        return [fig]
+        angle, phase = self.rotation()
+        summary = ", ".join(f"{m}: F = {f['state_fidelity']:.3f}" for m, f in fits.items())
+        return [an.plot_bloch({m: f["bloch"] for m, f in fits.items()}, self.expected_bloch(),
+                              title=f"Tomography, prep {angle:.1f} deg about {phase:.0f} deg | {summary}")]
