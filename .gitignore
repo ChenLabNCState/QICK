@@ -1,0 +1,10 @@
+# measurement data (large; stays on the board / lab drive)
+Lab_Data/
+
+# Python / Jupyter caches
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# temporary file written while saving the calibration
+calibrations/*.tmp

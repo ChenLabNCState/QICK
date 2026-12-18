@@ -1,0 +1,60 @@
+{
+    "updated": "2026-12-18T10:56:39",
+    "source": "defaults",
+    "calibration": {
+        "qubit_name": "Q1",
+        "hardware": {
+            "res_ch": 1,
+            "qubit_ch": 0,
+            "ro_ch": 1
+        },
+        "readout": {
+            "f_res": 6642.35,
+            "gain": 600,
+            "length_us": 3.5,
+            "adc_trig_offset_us": 0.5,
+            "phase_deg": 0.0,
+            "angle_rad": 0.0,
+            "threshold": null,
+            "fidelity": null,
+            "p_e_given_g": null,
+            "p_g_given_e": null
+        },
+        "qubit": {
+            "f_ge": 4476.6,
+            "pi_gain": 20000,
+            "pi_length_us": 0.115,
+            "pi2_gain": 10000,
+            "pi2_length_us": 0.115,
+            "relax_delay_us": 1000.0,
+            "t1_us": null,
+            "t2_star_us": null,
+            "t2_echo_us": null
+        }
+    },
+    "last_updated": {
+        "qubit_name": "2026-12-18T10:56:39 (defaults)",
+        "hardware.res_ch": "2026-12-18T10:56:39 (defaults)",
+        "hardware.qubit_ch": "2026-12-18T10:56:39 (defaults)",
+        "hardware.ro_ch": "2026-12-18T10:56:39 (defaults)",
+        "readout.f_res": "2026-12-18T10:56:39 (defaults)",
+        "readout.gain": "2026-12-18T10:56:39 (defaults)",
+        "readout.length_us": "2026-12-18T10:56:39 (defaults)",
+        "readout.adc_trig_offset_us": "2026-12-18T10:56:39 (defaults)",
+        "readout.phase_deg": "2026-12-18T10:56:39 (defaults)",
+        "readout.angle_rad": "2026-12-18T10:56:39 (defaults)",
+        "readout.threshold": "2026-12-18T10:56:39 (defaults)",
+        "readout.fidelity": "2026-12-18T10:56:39 (defaults)",
+        "readout.p_e_given_g": "2026-12-18T10:56:39 (defaults)",
+        "readout.p_g_given_e": "2026-12-18T10:56:39 (defaults)",
+        "qubit.f_ge": "2026-12-18T10:56:39 (defaults)",
+        "qubit.pi_gain": "2026-12-18T10:56:39 (defaults)",
+        "qubit.pi_length_us": "2026-12-18T10:56:39 (defaults)",
+        "qubit.pi2_gain": "2026-12-18T10:56:39 (defaults)",
+        "qubit.pi2_length_us": "2026-12-18T10:56:39 (defaults)",
+        "qubit.relax_delay_us": "2026-12-18T10:56:39 (defaults)",
+        "qubit.t1_us": "2026-12-18T10:56:39 (defaults)",
+        "qubit.t2_star_us": "2026-12-18T10:56:39 (defaults)",
+        "qubit.t2_echo_us": "2026-12-18T10:56:39 (defaults)"
+    }
+}
