@@ -6,12 +6,16 @@ analysis.py           fits and plots (no qick needed: works on a laptop too)
 save.py               data saving -> Lab_Data/<qubit>/<YY_MM_DD>/<Experiment>/
 calibration.py        typed calibration (Hardware / Readout / Qubit) + latest/history store
 calibrate_all.py      the whole calibration sequence in one call, no prompts
+pulses.py             PulseShape: square or flat-top with Gaussian / sin^2 edges (+ envelope math)
+dissipation_model.py  theory of two-photon pumping / dissipation (rate model, 4-level master equation, fits)
 calibrations/<qubit>/
     latest_calibration.json     most recent value of every parameter
     calibration_history.jsonl   one line per saved calibration: what changed, data path, full snapshot
 calibration_scripts/  notebooks, run in this order:
     resonator.ipynb  -> qubit_freq.ipynb -> rabi.ipynb -> IQ.ipynb -> T1_T2.ipynb -> tomography.ipynb
     calibrate_all.ipynb   everything at once
+experiment_scripts/   experiments that are not calibrations:
+    dissipation.ipynb     two-photon pumping and dissipator, theory fits
 ```
 
 ## Using an experiment
@@ -77,6 +81,21 @@ calibrate_all(soc, soccfg, CalibrationStore("Q1"), fidelity_threshold=0.90,
 Runs time of flight -> resonator -> two-tone -> rough chevron -> length Rabi -> amplitude Rabi -> single shot ->
 T1 -> Ramsey -> Ramsey frequency -> Hahn echo -> tomography (+x, +y, +z, magic state), saving every
 fit without asking. Below the fidelity threshold the later steps use `fit_on="population"`.
+
+## Dissipation engineering (`experiment_scripts/dissipation.ipynb`)
+
+| experiment | what |
+|---|---|
+| `TwoPhotonSpectroscopy` | P_e vs epsilon (swept in the tProc) at a fixed drive length -> eps0 |
+| `TwoPhotonTimeDomain` | P_e vs drive length at a fixed epsilon -> Gamma_eff, Gamma_drive |
+| `TwoPhotonMap` | epsilon x drive length, global master-equation fit (eps0, g, kappa) + rate spectrum |
+| `TwoPhotonGainSweep` | spectra vs qubit-drive gain -> Stark shift ~ gain^2, g ~ gain |
+
+All take `process="pump"` (|g,0> -> |e,0>) or `"diss"` (|e,0> -> |g,0>), the drive settings
+(`delta_MHz`, `cav_gain`, `qubit_gain`, `f_cav_MHz`, `f_qubit_MHz`, ...) and `drive_pulse`, e.g.
+`PulseShape.gaussian(ramp_us=0.1)` (default) or `PulseShape.square()`. Like T1 / Ramsey they record every
+shot and |g>/|e> references, so `fit_on` can be `"threshold"`, `"population"` or raw I/Q.
+`TimeOfFlight(pulse=...)` takes the same pulse option. None of them change the calibration.
 
 ## Calibration history
 

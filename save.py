@@ -104,7 +104,8 @@ def save_analysis(stem: Path | str, fits: Optional[Dict[str, Dict[str, Any]]] = 
     stem, figures = Path(stem), list(figures)
     for old in stem.parent.glob(f"{stem.name}_fig*.png"):
         old.unlink()
-    clean = {name or "fit": {k: v for k, v in fit.items() if not callable(v)} for name, fit in (fits or {}).items()}
+    clean = {name or "fit": {k: v for k, v in fit.items() if not callable(v) and not k.startswith("_")}
+             for name, fit in (fits or {}).items()}
     write_json(f"{stem}_fit.json", {"options": options or {}, "fits": clean})
     for i, fig in enumerate(figures, start=1):
         save_figure(fig, stem, i)

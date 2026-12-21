@@ -230,20 +230,38 @@ def lorentzian(f, f0, fwhm, A, offset):
     return offset + A / (1 + ((f - f0) / (fwhm / 2)) ** 2)
 
 
-LORENTZIAN_PARAMS = ("f0", "fwhm", "A", "offset")
+LORENTZIAN_PARAMS = ("f0", "fwhm", "A", "offset", "slope")
 
 
-def fit_lorentzian(freqs, y, p0: Optional[Mapping] = None) -> Dict:
-    """Peak or dip (the sign of A is free). Parameters: f0, fwhm, A, offset."""
+def lorentzian_sloped(f, f0, fwhm, A, offset, slope):
+    return lorentzian(f, f0, fwhm, A, offset) + slope * (f - f0)
+
+
+def fit_lorentzian(freqs, y, p0: Optional[Mapping] = None, sloped: bool = False) -> Dict:
+    """Peak or dip (the sign of A is free). Parameters: f0, fwhm, A, offset (+ slope if sloped=True,
+    a linear background)."""
     f, y = np.asarray(freqs, float), np.asarray(y, float)
-    base = np.median(y)
-    k = np.argmax(np.abs(y - base))
-    lo, hi = [f[0], 0, -np.inf, -np.inf], [f[-1], f[-1] - f[0], np.inf, np.inf]
-    guess = _with_p0(LORENTZIAN_PARAMS, [f[k], max(3 * (f[1] - f[0]), (f[-1] - f[0]) / 20), y[k] - base, base],
-                     p0, lo, hi)
-    popt, pcov = curve_fit(lorentzian, f, y, p0=guess, maxfev=20000, bounds=(lo, hi))
+    edge = max(3, len(y) // 20)
+    slope0 = (y[-edge:].mean() - y[:edge].mean()) / (f[-1] - f[0]) if sloped else 0.0
+    flat = y - slope0 * (f - f.mean())
+    base = np.median(flat)
+    k = int(np.argmax(np.abs(flat - base)))
+    guess = [f[k], max(3 * abs(f[1] - f[0]), (f[-1] - f[0]) / 20), flat[k] - base, base + slope0 * (f[k] - f.mean())]
+    lo, hi = [f.min(), 0, -np.inf, -np.inf], [f.max(), f.max() - f.min(), np.inf, np.inf]
+    model, names = lorentzian, LORENTZIAN_PARAMS[:4]
+    if sloped:
+        guess, lo, hi, model, names = guess + [slope0], lo + [-np.inf], hi + [np.inf], lorentzian_sloped, LORENTZIAN_PARAMS
+    if p0 and "slope" in p0 and not sloped:
+        raise ValueError("p0['slope'] needs sloped=True")
+    popt, pcov = curve_fit(model, f, y, p0=_with_p0(names, guess, p0, lo, hi), maxfev=20000, bounds=(lo, hi))
     err = _errors(pcov)
-    return dict(f0_MHz=popt[0], f0_err_MHz=err[0], fwhm_MHz=popt[1], amplitude=popt[2], popt=popt)
+    return dict(f0_MHz=popt[0], f0_err_MHz=err[0], fwhm_MHz=popt[1], fwhm_err_MHz=err[1], amplitude=popt[2],
+                popt=popt)
+
+
+def lorentzian_curve(f, fit: Dict):
+    p = fit["popt"]
+    return lorentzian_sloped(f, *p) if len(p) == 5 else lorentzian(f, *p)
 
 
 # ======================================================================================

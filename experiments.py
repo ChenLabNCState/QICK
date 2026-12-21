@@ -42,9 +42,11 @@ from tqdm.auto import tqdm
 
 import analysis as an
 from calibration import Calibration, CalibrationStore, diff
+from pulses import MIN_FLAT_CYCLES, PulseShape
 from save import load_run, save_analysis, save_data
 
 MAX_GAIN = 32766        # full scale of the DAC gain register
+_GAIN_WARNED = set()    # (channel, gain) pairs already warned about (shaped pulses)
 
 
 def connect(**kwargs) -> Tuple[Any, Any]:
@@ -109,10 +111,16 @@ class SingleQubitProgram:
         self.declare_gen(ch=hw.res_ch, nqz=self.nqz(hw.res_ch, freq))
         self.declare_readout(ch=hw.ro_ch, length=self.us2cycles(window_us, ro_ch=hw.ro_ch),
                              freq=freq, gen_ch=hw.res_ch)
-        self.set_pulse_registers(ch=hw.res_ch, style="const",
-                                 freq=self.freq2reg(freq, gen_ch=hw.res_ch, ro_ch=hw.ro_ch),
-                                 phase=self.deg2reg(ro.phase_deg % 360, gen_ch=hw.res_ch),
-                                 gain=int(gain), length=self.us2cycles(pulse_us, gen_ch=hw.res_ch))
+        self.ro_freq_reg = self.freq2reg(freq, gen_ch=hw.res_ch, ro_ch=hw.ro_ch)
+        self._ro_pulse = dict(ch=hw.res_ch, style="const", freq=self.ro_freq_reg,
+                              phase=self.deg2reg(ro.phase_deg % 360, gen_ch=hw.res_ch),
+                              gain=int(gain), length=self.us2cycles(pulse_us, gen_ch=hw.res_ch))
+        self.set_readout_registers()
+
+    def set_readout_registers(self):
+        """(Re)load the readout pulse: needed before measuring if the readout DAC also played
+        another pulse (e.g. a cavity drive) in the same shot."""
+        self.set_pulse_registers(**self._ro_pulse)
 
     def setup_qubit(self, f_ge: Optional[float] = None):
         """Declare the qubit DAC and remember the drive frequency register."""
@@ -136,6 +144,42 @@ class SingleQubitProgram:
         q = self.qubit_cal
         self.set_qubit_pulse(q.pi2_gain, self.qubit_cycles(q.pi2_length_us), phase_deg)
         self.pulse(ch=self.hw.qubit_ch)
+
+    # -- shaped pulses (flat top with Gaussian / sin^2 edges, see pulses.PulseShape) --------
+    def add_edge_envelope(self, ch: int, pulse: PulseShape, name: str = "edge"):
+        """Register the edge waveform on generator ch (once per channel, in initialize())."""
+        if not pulse.shaped:
+            return
+        ramp = max(1, self.us2cycles(pulse.ramp_us, gen_ch=ch))
+        if pulse.edge == "gauss":
+            sigma = ramp / pulse.nsigma
+            if getattr(self, "GAUSS_BUG", False):
+                sigma *= np.sqrt(2)          # tProc v1 add_gauss makes sigma sqrt(2) too narrow
+            self.add_gauss(ch=ch, name=name, sigma=sigma, length=2 * ramp)
+        else:
+            self.add_cosine(ch=ch, name=name, length=2 * ramp)
+
+    def set_shaped_pulse(self, ch: int, freq_reg: int, phase_reg: int, gain: int, length_us: float,
+                         pulse: PulseShape, name: str = "edge"):
+        """Load a pulse of total length length_us (edges included): square for pulse.shape="const",
+        otherwise flat top with the edge from add_edge_envelope(). The flat part plays at the same
+        amplitude as a square pulse of the same gain (qick plays the flat segment at gain // 2,
+        so the register gets 2 * gain; above MAX_GAIN // 2 the amplitude is capped)."""
+        if not pulse.shaped:
+            self.set_pulse_registers(ch=ch, style="const", freq=freq_reg, phase=phase_reg, gain=int(gain),
+                                     length=self.us2cycles(length_us, gen_ch=ch))
+            return
+        ramp = max(1, self.us2cycles(pulse.ramp_us, gen_ch=ch))
+        flat = max(self.us2cycles(length_us, gen_ch=ch) - 2 * ramp, MIN_FLAT_CYCLES)
+        gain_ft = 2 * int(gain)
+        if gain_ft > MAX_GAIN:
+            if (ch, gain) not in _GAIN_WARNED:
+                warnings.warn(f"ch {ch}: gain {gain} is above {MAX_GAIN // 2}, the most a shaped pulse can match; "
+                              f"playing {MAX_GAIN // 2} ({MAX_GAIN // 2 / gain:.2f} of the requested amplitude)")
+                _GAIN_WARNED.add((ch, gain))
+            gain_ft = MAX_GAIN
+        self.set_pulse_registers(ch=ch, style="flat_top", freq=freq_reg, phase=phase_reg, gain=gain_ft,
+                                 waveform=name, length=flat)
 
     def project_x(self, phase_deg: float = 90.0):
         """pi/2 about Y (phase 90 deg): maps <sigma_x> onto <sigma_z>."""
@@ -163,14 +207,20 @@ class ResonatorProgram(SingleQubitProgram, AveragerProgram):
     """Readout tone only, at one frequency and gain (software frequency loop)."""
 
     def __init__(self, soccfg, exp, freq_MHz: float, gain: int, pulse_us: float,
-                 adc_trig_offset_us: float, relax_us: float, window_us: Optional[float] = None):
+                 adc_trig_offset_us: float, relax_us: float, window_us: Optional[float] = None,
+                 pulse: Optional[PulseShape] = None):
         self.freq_MHz, self.gain = freq_MHz, gain
         self.pulse_us, self.adc_offset_us, self.relax_us = pulse_us, adc_trig_offset_us, relax_us
         self.window_us = pulse_us - adc_trig_offset_us if window_us is None else window_us
+        self.shape = pulse or PulseShape.square()
         super().__init__(soccfg, exp)
 
     def initialize(self):
         self.setup_readout(self.freq_MHz, self.gain, self.pulse_us, window_us=self.window_us)
+        if self.shape.shaped:                # replace the square readout pulse by the shaped one
+            ch = self.hw.res_ch
+            self.add_edge_envelope(ch, self.shape)
+            self.set_shaped_pulse(ch, self.ro_freq_reg, self._ro_pulse["phase"], self.gain, self.pulse_us, self.shape)
         self.synci(200)
 
     def body(self):
@@ -388,6 +438,60 @@ class TomographyProgram(SingleQubitProgram, AveragerProgram):
         elif self.basis == "y":
             self.project_y(e.y_phase_deg)
         self.measure_and_relax()
+
+
+class TwoPhotonProgram(SingleQubitProgram, RAveragerProgram):
+    """Two-photon drive (cavity + qubit tones played together), then readout.
+
+        pump:  |g,0> -> |e,1> -> (kappa) |e,0>          drives at f_cav - delta and f_q + delta + eps
+        diss:  pi pulse to |e,0>, then |e,0> -> |g,1> -> (kappa) |g,0>
+
+    The qubit-drive frequency (epsilon) is swept in the tProc; the drive length is fixed per program.
+    Both drives use exp.drive_pulse (square or shaped edges). The cavity drive and the readout share
+    the readout DAC, so the readout pulse is reloaded before measuring.
+    """
+
+    def __init__(self, soccfg, exp: "_TwoPhoton", eps_start_MHz: float, eps_step_MHz: float, expts: int,
+                 drive_length_us: float):
+        self.eps_start, self.eps_step, self.expts = eps_start_MHz, eps_step_MHz, int(expts)
+        self.drive_length_us = drive_length_us
+        super().__init__(soccfg, exp, sweep=dict(start=eps_start_MHz, step=eps_step_MHz, expts=expts))
+
+    def initialize(self):
+        e, hw = self.exp, self.hw
+        self.setup_readout()
+        f0 = e.qubit_base_MHz() + e.delta_MHz + self.eps_start
+        self.setup_qubit()                                     # calibrated f_ge: pi pulse (dissipator)
+        self.f_cav_reg = self.freq2reg(e.cavity_base_MHz() - e.delta_MHz, gen_ch=hw.res_ch)
+        start_reg = self.freq2reg(f0, gen_ch=hw.qubit_ch)
+        self.step_reg = self.freq2reg(self.eps_step, gen_ch=hw.qubit_ch)
+        self.r_qfreq = self.sreg(hw.qubit_ch, "freq")
+        self.r_drive = self.R_A                                # qubit-drive frequency, stepped in update()
+        self.safe_regwi(self.q_rp, self.r_drive, start_reg)
+        self.qubit_phase_reg = self.deg2reg(e.qubit_drive_phase() % 360, gen_ch=hw.qubit_ch)
+        self.add_edge_envelope(hw.res_ch, e.drive_pulse)
+        self.add_edge_envelope(hw.qubit_ch, e.drive_pulse)
+        # epsilon actually played (register rounding)
+        played = self.reg2freq(start_reg + self.step_reg * np.arange(self.expts), gen_ch=hw.qubit_ch)
+        self.eps_MHz = played - e.qubit_base_MHz() - e.delta_MHz
+        self.synci(200)
+
+    def body(self):
+        e, hw = self.exp, self.hw
+        if e.process == "diss":
+            self.play_pi()
+            self.sync_all(self.us2cycles(0.05))
+        self.set_shaped_pulse(hw.res_ch, self.f_cav_reg, 0, e.cav_gain, self.drive_length_us, e.drive_pulse)
+        self.pulse(ch=hw.res_ch)
+        self.set_shaped_pulse(hw.qubit_ch, 0, self.qubit_phase_reg, e.qubit_gain, self.drive_length_us, e.drive_pulse)
+        self.mathi(self.q_rp, self.r_qfreq, self.r_drive, "+", 0)     # swept drive frequency
+        self.pulse(ch=hw.qubit_ch)
+        self.sync_all(self.us2cycles(0.05 + e.wait_decay_us))
+        self.set_readout_registers()
+        self.measure_and_relax(relax_us=e.relax_delay_us)
+
+    def update(self):
+        self.mathi(self.q_rp, self.r_drive, self.r_drive, "+", self.step_reg)
 
 
 # ======================================================================================
@@ -725,8 +829,14 @@ class _Sweep1D(Experiment):
         return fits
 
     def plot_all(self, data, fits):
-        names = list(dict.fromkeys([*self.show, *self.quantities()]))
-        panels = [(n, self.quantity(data, n), an.QUANTITY_LABELS[n]) for n in names]
+        panels = []
+        for n in dict.fromkeys([*self.show, *self.quantities()]):
+            try:
+                panels.append((n, self.quantity(data, n), an.QUANTITY_LABELS[n]))
+            except (ValueError, KeyError) as err:
+                warnings.warn(f"[{self.NAME}] cannot plot {n}: {err}")
+        if not panels:
+            return []
         x = np.asarray(data[self.X_KEY], float)
         overlays = {}
         for q, fit in fits.items():
@@ -753,6 +863,7 @@ class TimeOfFlight(Experiment):
     gain: Optional[int] = None              # None: calibrated readout gain
     pulse_length_us: float = 1.0
     window_us: float = 3.0                  # clipped to the decimated buffer
+    pulse: PulseShape = field(default_factory=PulseShape.square)   # e.g. PulseShape.gaussian(0.1)
     relax_delay_us: float = 1.0
     reps: int = 1                           # the decimated buffer holds one shot
     rounds: int = 1000                      # software averages
@@ -768,7 +879,8 @@ class TimeOfFlight(Experiment):
         window = min(self.window_us, max_us)
         prog = ResonatorProgram(soccfg, self, ro.f_res if self.freq_MHz is None else self.freq_MHz,
                                 ro.gain if self.gain is None else self.gain, self.pulse_length_us,
-                                adc_trig_offset_us=0.0, relax_us=self.relax_delay_us, window_us=window)
+                                adc_trig_offset_us=0.0, relax_us=self.relax_delay_us, window_us=window,
+                                pulse=self.pulse)
         t, I, Q = _acquire_trace(prog, soc, progress)
         return dict(time_us=t, I=I, Q=Q)
 
@@ -778,10 +890,18 @@ class TimeOfFlight(Experiment):
                         level=float(np.median(np.hypot(data["I"], data["Q"]))))
         fit = an.find_arrival(data["time_us"], data["I"], data["Q"], self.edge_fraction)
         fit["how"] = "edge"
+        if self.pulse.shaped:
+            # a ramped edge reaches edge_fraction later than the pulse starts: remove that delay
+            from pulses import envelope
+            t = np.linspace(0, self.pulse.ramp_us, 2001)
+            delay = float(t[np.argmax(envelope(t, self.pulse_length_us, self.pulse) >= self.edge_fraction)])
+            fit["edge_crossing_us"], fit["edge_delay_us"] = fit["arrival_us"], delay
+            fit["arrival_us"] -= delay
         return fit
 
     def plot(self, data, fit):
-        return [an.plot_time_of_flight(data["time_us"], data["I"], data["Q"], fit)]
+        return [an.plot_time_of_flight(data["time_us"], data["I"], data["Q"], fit,
+                                       title=f"Time of flight ({self.pulse.label()} pulse)")]
 
     def updated_calibration(self, fit, cal):
         return cal.with_readout(adc_trig_offset_us=round(float(fit["arrival_us"]) + self.margin_us, 4))
@@ -925,7 +1045,7 @@ class QubitSpectroscopy(_Sweep1D):
         return an.fit_lorentzian(x, y, self.p0)
 
     def model(self, fit, x):
-        return an.lorentzian(x, *fit["popt"])
+        return an.lorentzian_curve(x, fit)
 
     def from_value(self, x0):
         return dict(f0_MHz=float(x0))
@@ -1704,3 +1824,378 @@ class StateTomography(Experiment):
         summary = ", ".join(f"{m}: F = {f['state_fidelity']:.3f}" for m, f in fits.items())
         return [an.plot_bloch({m: f["bloch"] for m, f in fits.items()}, self.expected_bloch(),
                               title=f"Tomography, prep {angle:.1f} deg about {phase:.0f} deg | {summary}")]
+
+
+# ======================================================================================
+# Dissipation engineering: two-photon pumping |g,0> -> |e,0> and dissipator |e,0> -> |g,0>
+# (theory and fits: dissipation_model.py)
+# ======================================================================================
+@dataclass
+class _TwoPhoton(_StateReadoutSweep):
+    """Shared settings of the two-photon experiments (see TwoPhotonProgram).
+
+    process      "pump" (|g,0> -> |e,1> -> |e,0>) or "diss" (pi pulse, |e,0> -> |g,1> -> |g,0>)
+    delta_MHz    detuning of the two drives: cavity at f_cav - delta, qubit at f_qubit + delta + eps
+    f_cav_MHz    dressed cavity frequency (pump: qubit in g, diss: qubit in e); None = readout f_res
+    f_qubit_MHz  qubit frequency used for the drive (diss: with one photon); None = calibrated f_ge
+    qubit_phase_deg  None = 0 (pump) / 180 (diss)
+    drive_pulse  envelope of both drives (default: flat top with Gaussian edges; PulseShape.square() for square)
+    t1_us        T1 for the models; None = calibrated qubit.t1_us
+    Every run records the averaged I/Q, every shot and |g>/|e> references, so fit_on can be
+    "I", "Q", "magnitude", "phase", "population" or "threshold" (as for T1 / Ramsey).
+    """
+    process: str = "pump"
+    delta_MHz: float = 10.0
+    f_cav_MHz: Optional[float] = None
+    cav_gain: int = 3000
+    f_qubit_MHz: Optional[float] = None
+    qubit_gain: int = 10000
+    qubit_phase_deg: Optional[float] = None
+    drive_pulse: PulseShape = field(default_factory=PulseShape.gaussian)
+    wait_decay_us: float = 0.0
+    relax_delay_us: Optional[float] = None       # None = calibrated relax delay
+    reps: int = 500
+    # analysis
+    t1_us: Optional[float] = None
+
+    def __post_init__(self):
+        if self.process not in ("pump", "diss"):
+            raise ValueError("process must be 'pump' or 'diss'")
+
+    def cavity_base_MHz(self) -> float:
+        return self.cal.readout.f_res if self.f_cav_MHz is None else self.f_cav_MHz
+
+    def qubit_base_MHz(self) -> float:
+        return self.cal.qubit.f_ge if self.f_qubit_MHz is None else self.f_qubit_MHz
+
+    def qubit_drive_phase(self) -> float:
+        if self.qubit_phase_deg is not None:
+            return self.qubit_phase_deg
+        return 0.0 if self.process == "pump" else 180.0
+
+    def expected_eps0(self) -> float:
+        """Resonance without Stark shifts: 0 (pump) or -2 delta (diss)."""
+        return 0.0 if self.process == "pump" else -2 * self.delta_MHz
+
+    def gamma1(self) -> float:
+        t1 = self.t1_us if self.t1_us is not None else self.cal.qubit.t1_us
+        if t1 is None:
+            raise ValueError("no T1: run T1 (qubit.t1_us) or pass t1_us=...")
+        return 1.0 / t1
+
+    def describe_drives(self) -> str:
+        return (f"{self.process}, delta {self.delta_MHz} MHz, cav {self.cavity_base_MHz() - self.delta_MHz:.3f} MHz "
+                f"@ {self.cav_gain}, qubit gain {self.qubit_gain}, {self.drive_pulse.label()}")
+
+    def _program(self, soccfg, eps_values, drive_length_us, exp=None):
+        eps_values = np.atleast_1d(np.asarray(eps_values, float))
+        step = float(eps_values[1] - eps_values[0]) if eps_values.size > 1 else 0.0
+        return TwoPhotonProgram(soccfg, exp or self, float(eps_values[0]), step, eps_values.size, drive_length_us)
+
+    def _references(self, soc, soccfg) -> Dict[str, Any]:
+        if not self.measure_references:
+            return {}
+        return dict(ref_g=np.array(_acquire_point(StateProgram(soccfg, self, excited=False), soc)),
+                    ref_e=np.array(_acquire_point(StateProgram(soccfg, self, excited=True), soc)))
+
+    def _run(self, prog, soc, progress) -> Dict[str, np.ndarray]:
+        if self.save_shots:
+            I, Q, sI, sQ = _acquire_sweep_shots(prog, soc, progress)
+            return dict(I=I, Q=Q, shots_I=sI, shots_Q=sQ)
+        I, Q = _acquire_sweep(prog, soc, progress)
+        return dict(I=I, Q=Q)
+
+    def _scale_for(self, quantity: str) -> Dict[str, float]:
+        """Readout scale for the model: P_e directly for population / threshold."""
+        return {"I_off": 0.0, "I_scale": 1.0} if quantity in ("population", "threshold") else {}
+
+
+@dataclass
+class TwoPhotonSpectroscopy(_TwoPhoton):
+    """P_e vs epsilon at a fixed drive length (epsilon swept in the tProc). Lorentzian fit
+    (sloped background by default) -> eps0. With long drives the width is saturation-broadened,
+    not kappa (see TwoPhotonMap). Does not change the calibration."""
+    NAME: ClassVar[str] = "TwoPhotonSpectroscopy"
+    eps_start_MHz: float = -10.0
+    eps_stop_MHz: float = 0.0
+    points: int = 101
+    drive_length_us: float = 20.0
+    # analysis
+    sloped_background: bool = True
+
+    X_KEY: ClassVar[str] = "eps_MHz"
+    X_LABEL: ClassVar[str] = "epsilon (MHz)"
+    EXTREMUM_OK: ClassVar[bool] = True
+
+    def acquire(self, soc, soccfg, progress=True):
+        prog = self._program(soccfg, np.linspace(self.eps_start_MHz, self.eps_stop_MHz, self.points),
+                             self.drive_length_us)
+        return dict(eps_MHz=prog.eps_MHz, **self._run(prog, soc, progress), **self._references(soc, soccfg))
+
+    def fit_model(self, x, y, quantity):
+        return an.fit_lorentzian(x, y, self.p0, sloped=self.sloped_background)
+
+    def model(self, fit, x):
+        return an.lorentzian_curve(x, fit)
+
+    def from_value(self, x0):
+        return dict(f0_MHz=float(x0))
+
+    def describe(self, fit):
+        if "fwhm_MHz" in fit:
+            return f"eps0 = {fit['f0_MHz']:.3f} MHz, FWHM = {fit['fwhm_MHz']:.3f} MHz"
+        return f"eps0 = {fit['f0_MHz']:.3f} MHz ({fit['how']})"
+
+    def markers(self, fit):
+        return [fit["f0_MHz"]]
+
+    def plot_title(self):
+        return f"Two-photon spectroscopy ({self.describe_drives()}, T = {self.drive_length_us} us)"
+
+
+@dataclass
+class TwoPhotonTimeDomain(_TwoPhoton):
+    """P_e vs drive length at a fixed epsilon (one program per length). Exponential fit ->
+    Gamma_eff, and Gamma_drive = Gamma_eff - 1/T1 if T1 is known. Does not change the calibration."""
+    NAME: ClassVar[str] = "TwoPhotonTimeDomain"
+    eps_MHz: float = -3.0
+    length_start_us: float = 0.1
+    length_stop_us: float = 50.0
+    points: int = 101
+
+    X_KEY: ClassVar[str] = "drive_us"
+    X_LABEL: ClassVar[str] = "drive length (us)"
+
+    def acquire(self, soc, soccfg, progress=True):
+        lengths = np.linspace(self.length_start_us, self.length_stop_us, self.points)
+        rows = [self._run(self._program(soccfg, [self.eps_MHz], L), soc, progress=False)
+                for L in tqdm(lengths, desc=self.NAME, disable=not progress)]
+        data = {k: np.concatenate([r[k] for r in rows]) for k in rows[0]}
+        return dict(drive_us=lengths, eps_MHz=np.array([self.eps_MHz]), **data, **self._references(soc, soccfg))
+
+    def fit_model(self, x, y, quantity):
+        fit = an.fit_exp_decay(x, y, self.p0)
+        fit["Gamma_eff"] = 1.0 / fit["T_us"]
+        fit["Gamma_eff_err"] = fit["T_err_us"] / fit["T_us"] ** 2
+        try:
+            fit["Gamma_drive"] = fit["Gamma_eff"] - self.gamma1()
+        except ValueError:
+            pass
+        return fit
+
+    def model(self, fit, x):
+        return an.exp_decay(x, *fit["popt"])
+
+    def describe(self, fit):
+        extra = f", Gamma_drive = {fit['Gamma_drive']:.4f}/us" if "Gamma_drive" in fit else ""
+        return f"T_eff = {fit['T_us']:.2f} +- {fit['T_err_us']:.2f} us (Gamma_eff = {fit['Gamma_eff']:.4f}/us{extra})"
+
+    def plot_title(self):
+        return f"Two-photon time domain ({self.describe_drives()}, eps = {self.eps_MHz} MHz)"
+
+
+@dataclass
+class TwoPhotonMap(_TwoPhoton):
+    """P_e on an epsilon x drive-length grid, fitted globally with one (eps0, g, kappa) by the
+    master-equation model, plus the rate spectrum Gamma_eff(eps) from the trace at each epsilon
+    (a Lorentzian of FWHM kappa/2pi). The main test of the model. Does not change the calibration.
+
+    fit_on  one quantity ("population" / "threshold" fix the readout scale to P_e)
+    model   "lindblad" (master equation) or "analytic" (rate model)
+    fixed   parameters to hold, e.g. {"kappa_MHz": 0.5}
+    """
+    NAME: ClassVar[str] = "TwoPhotonMap"
+    eps_center_MHz: Optional[float] = None       # None: 0 (pump) or -2 delta (diss)
+    eps_half_span_MHz: float = 2.5
+    eps_points: int = 41
+    drive_lengths_us: List[float] = field(default_factory=lambda: [0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24])
+    # analysis
+    model: str = "lindblad"
+    fixed: Optional[Dict[str, float]] = None
+    rate_spectrum: bool = True
+
+    def eps_values(self) -> np.ndarray:
+        c = self.expected_eps0() if self.eps_center_MHz is None else self.eps_center_MHz
+        return np.linspace(c - self.eps_half_span_MHz, c + self.eps_half_span_MHz, self.eps_points)
+
+    def acquire(self, soc, soccfg, progress=True):
+        eps = self.eps_values()
+        cols, played = [], None
+        for L in tqdm(self.drive_lengths_us, desc=self.NAME, disable=not progress):
+            prog = self._program(soccfg, eps, L)
+            played = prog.eps_MHz
+            cols.append(self._run(prog, soc, progress=False))
+        data = {k: np.stack([c[k] for c in cols], axis=1) for k in cols[0]}     # [n_eps, n_T, ...]
+        return dict(eps_MHz=played, drive_us=np.asarray(self.drive_lengths_us, float), **data,
+                    **self._references(soc, soccfg))
+
+    def _fit_one(self, data, quantity):
+        import dissipation_model as dm
+        y = self.quantity(data, quantity)
+        ds = dm.make_dataset(data["eps_MHz"], data["drive_us"], y, self.process)
+        fixed = {**self._scale_for(quantity), **(self.fixed or {})}
+        res = dm.fit_eps_model_auto([ds], self.gamma1(), pulse=self.drive_pulse, fixed=fixed, method=self.model)
+        dm.print_fit(res, f"{self.NAME} [{quantity}]")
+        fit: Dict[str, Any] = {**dm.fit_summary(res), "fit_on": quantity, "model_map": res["surface"](0), "_res": res}
+        if self.process == "diss":
+            fit["stark_offset_MHz"] = fit["eps0"] + 2 * self.delta_MHz          # s_q - s_c
+        if self.rate_spectrum:
+            v = res["values"]
+            P = (y - v["I_off"]) / v["I_scale"]
+            rs = dm.rate_spectrum(data["eps_MHz"], data["drive_us"], P, self.gamma1(), v["kappa_MHz"],
+                                  self.process, self.drive_pulse)
+            fit["Gamma_eff"], fit["Gamma_eff_err"], fit["_rates"] = rs["Gamma_eff"], rs["Gamma_err"], rs
+            if "kappa_MHz" in rs:
+                fit["kappa_from_rates_MHz"], fit["kappa_from_rates_err_MHz"] = rs["kappa_MHz"], rs["kappa_err_MHz"]
+        return fit
+
+    def fit_quantities(self, data):
+        fits = {}
+        for q in self.quantities():
+            try:
+                fits[q] = self._fit_one(data, q)
+            except Exception as err:                         # noqa: BLE001
+                warnings.warn(f"[{self.NAME}] fit on {q} failed: {err!r}")
+        return fits
+
+    def plot_all(self, data, fits):
+        import dissipation_model as dm
+        figs = []
+        for q in self.quantities():
+            y = self.quantity(data, q)
+            fit = fits.get(q)
+            if fit is None:
+                fig, ax = plt.subplots(figsize=(8, 5))
+                pcm = ax.pcolormesh(np.arange(len(data["drive_us"])), data["eps_MHz"], y, shading="nearest")
+                fig.colorbar(pcm, ax=ax, label=an.QUANTITY_LABELS[q])
+                ax.set_xticks(np.arange(len(data["drive_us"])), [f"{t:g}" for t in data["drive_us"]], rotation=60)
+                ax.set_xlabel("drive length (us)"); ax.set_ylabel("epsilon (MHz)")
+                ax.set_title(f"{self.NAME} ({self.process}) - fit failed")
+                figs.append(fig)
+                continue
+            res = fit["_res"]
+            figs.append(dm.plot_map(data["eps_MHz"], data["drive_us"], y, fit["model_map"], zlabel=an.QUANTITY_LABELS[q],
+                                    title=f"{self.process} map [{q}] | eps0 = {fit['eps0']:.3f} MHz, g/2pi = "
+                                          f"{fit['g_MHz'] * 1e3:.1f} kHz, kappa/2pi = {fit['kappa_MHz']:.3f} MHz"))
+            figs.append(dm.plot_fit(res, f"{self.process}: spectra at every drive length, one parameter set",
+                                    ylabel=an.QUANTITY_LABELS[q]))
+            if "_rates" in fit:
+                figs.append(dm.plot_rate_spectrum(fit["_rates"], res, f"Rate spectrum ({self.process}, {q})"))
+        return figs
+
+
+@dataclass
+class TwoPhotonGainSweep(_TwoPhoton):
+    """Pump/dissipator spectra at several qubit-drive gains (fixed drive length). The model predicts
+    g ~ gain, Gamma_peak ~ gain^2 and eps0 = eps_b + c gain^2 (Stark shift), kappa independent of gain.
+    One drive length cannot separate g and kappa: fix kappa (``kappa_MHz``, e.g. from TwoPhotonMap)
+    and the readout scale (fit_on "population"/"threshold", or I_off / I_scale for raw quantities).
+    Does not change the calibration."""
+    NAME: ClassVar[str] = "TwoPhotonGainSweep"
+    qubit_gains: List[int] = field(default_factory=lambda: [4000, 8000, 12000, 16000])
+    eps_center_MHz: Optional[float] = None       # None: 0 (pump) or -2 delta (diss)
+    eps_half_span_MHz: float = 4.0
+    eps_points: int = 61
+    drive_length_us: float = 4.0
+    # analysis
+    model: str = "lindblad"
+    kappa_MHz: Optional[float] = None
+    I_off: Optional[float] = None
+    I_scale: Optional[float] = None
+
+    def eps_values(self) -> np.ndarray:
+        c = self.expected_eps0() if self.eps_center_MHz is None else self.eps_center_MHz
+        return np.linspace(c - self.eps_half_span_MHz, c + self.eps_half_span_MHz, self.eps_points)
+
+    def acquire(self, soc, soccfg, progress=True):
+        eps = self.eps_values()
+        rows, played = [], None
+        for g in tqdm(self.qubit_gains, desc=self.NAME, disable=not progress):
+            prog = self._program(soccfg, eps, self.drive_length_us, exp=replace(self, qubit_gain=int(g)))
+            played = prog.eps_MHz
+            rows.append(self._run(prog, soc, progress=False))
+        data = {k: np.stack([r[k] for r in rows]) for k in rows[0]}               # [n_gain, n_eps, ...]
+        return dict(qubit_gain=np.asarray(self.qubit_gains), eps_MHz=played, **data,
+                    **self._references(soc, soccfg))
+
+    def _fit_one(self, data, quantity):
+        import dissipation_model as dm
+        y = self.quantity(data, quantity)
+        fixed = self._scale_for(quantity)
+        if self.I_off is not None and self.I_scale is not None:
+            fixed = {"I_off": self.I_off, "I_scale": self.I_scale}
+        if self.kappa_MHz is not None:
+            fixed["kappa_MHz"] = self.kappa_MHz
+        if "I_scale" not in fixed or "kappa_MHz" not in fixed:
+            warnings.warn(f"[{self.NAME}] kappa and/or the readout scale are free: g and kappa are not well "
+                          f"separated by one drive length")
+        gains = np.asarray(data["qubit_gain"], float)
+        rows, fits_k = [], []
+        for k, gq in enumerate(gains):
+            ds = dm.make_dataset(data["eps_MHz"], [self.drive_length_us], y[k], self.process)
+            try:
+                r = dm.fit_eps_model_auto([ds], self.gamma1(), pulse=self.drive_pulse, fixed=fixed, method=self.model)
+            except Exception as err:                         # noqa: BLE001
+                print(f"  gain {gq:.0f}: fit failed ({err})")
+                fits_k.append(None)
+                continue
+            v, e = r["values"], r["errors"]
+            rows.append((gq, v["eps0"], e["eps0"], v["g_MHz"], e["g_MHz"], v["kappa_MHz"], e["kappa_MHz"], v["Gamma_peak"]))
+            fits_k.append(r)
+        if len(rows) < 2:
+            raise RuntimeError("fewer than two gains could be fitted")
+        gq, e0, e0e, gg, gge, kk, kke, Gp = (np.array(c) for c in zip(*rows))
+        c, b = np.polyfit(gq ** 2, e0, 1, w=1 / np.maximum(e0e, 1e-6))
+        w = 1 / np.maximum(gge, 1e-9) ** 2
+        m_g = float(np.sum(w * gg * gq) / np.sum(w * gq ** 2))
+        return dict(fit_on=quantity, qubit_gain=gq, eps0=e0, eps0_err=e0e, g_MHz=gg, g_err=gge, kappa_MHz=kk,
+                    kappa_err=kke, Gamma_peak=Gp, eps_b_MHz=float(b), stark_coeff_per_gain2=float(c),
+                    g_per_gain_MHz=m_g, _fits=fits_k, _y=y)
+
+    def fit_quantities(self, data):
+        fits = {}
+        for q in self.quantities():
+            try:
+                fits[q] = self._fit_one(data, q)
+            except Exception as err:                         # noqa: BLE001
+                warnings.warn(f"[{self.NAME}] fit on {q} failed: {err!r}")
+        return fits
+
+    def plot_all(self, data, fits):
+        figs = []
+        eps = data["eps_MHz"]
+        for q in self.quantities():
+            y, fit = self.quantity(data, q), fits.get(q)
+            fig, axs = plt.subplots(1, 4 if fit else 1, figsize=(22 if fit else 8, 4.6), squeeze=False)
+            axs = axs[0]
+            fine_eps = np.linspace(eps.min(), eps.max(), 400)
+            for k, gq in enumerate(data["qubit_gain"]):
+                col = plt.cm.plasma(k / max(1, len(data["qubit_gain"])))
+                axs[0].plot(eps, y[k], "o", ms=3, color=col, label=f"gain {gq}")
+                r = fit["_fits"][k] if fit else None
+                if r is not None:
+                    d = dict(r["datasets"][0], eps=fine_eps)
+                    axs[0].plot(fine_eps, r["surface"](0, d)[:, 0], "-", color=col)
+            axs[0].set_xlabel("epsilon (MHz)"); axs[0].set_ylabel(an.QUANTITY_LABELS[q])
+            axs[0].set_title(f"{self.process} spectra vs qubit gain (T = {self.drive_length_us} us)")
+            axs[0].legend(fontsize=8)
+            if fit:
+                gq = fit["qubit_gain"]
+                xs = np.linspace(0, gq.max() ** 2, 100)
+                axs[1].errorbar(gq ** 2 / 1e8, fit["eps0"], fit["eps0_err"], fmt="o")
+                axs[1].plot(xs / 1e8, fit["eps_b_MHz"] + fit["stark_coeff_per_gain2"] * xs, "r-",
+                            label=f"eps0 = {fit['eps_b_MHz']:.3f} + {fit['stark_coeff_per_gain2'] * 1e8:.4f} (gain/1e4)^2")
+                axs[1].set_xlabel("(qubit gain)^2 / 1e8"); axs[1].set_ylabel("eps0 (MHz)"); axs[1].set_title("Stark shift")
+                axs[2].errorbar(gq, fit["g_MHz"] * 1e3, fit["g_err"] * 1e3, fmt="o")
+                axs[2].plot([0, gq.max()], [0, fit["g_per_gain_MHz"] * gq.max() * 1e3], "r-", label="g ~ gain")
+                axs[2].set_xlabel("qubit gain"); axs[2].set_ylabel("g/2pi (kHz)"); axs[2].set_title("Effective coupling")
+                axs[3].errorbar(gq, fit["kappa_MHz"], fit["kappa_err"], fmt="o")
+                axs[3].set_xlabel("qubit gain"); axs[3].set_ylabel("kappa/2pi (MHz)")
+                axs[3].set_title("kappa (fixed)" if self.kappa_MHz is not None else "kappa should not depend on gain")
+                for ax in axs[1:]:
+                    ax.legend(fontsize=8) if ax.get_legend_handles_labels()[0] else None
+            for ax in axs:
+                ax.grid(alpha=0.3)
+            fig.tight_layout()
+            figs.append(fig)
+        return figs
